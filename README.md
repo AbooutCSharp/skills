@@ -1,3 +1,10 @@
+## Fork 同步记录 · 2026-12-22
+
+- 同步前的 Fork 提交为 [`4f78daf583208d85026199a8fef6a1ee6031cebd`](https://github.com/dotnet/skills/commit/4f78daf583208d85026199a8fef6a1ee6031cebd)。
+- 本次更新区间内未确认可用的稳定版本标签，保留同步前的提交作为回溯点。
+
+----
+
 # .NET Agent Skills
 
 [![Dashboard](https://github.com/dotnet/skills/actions/workflows/pages/pages-build-deployment/badge.svg)](https://dotnet.github.io/skills/)
