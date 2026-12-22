@@ -1,107 +1,56 @@
 ---
 name: "Markdown Linter"
 description: >
-  Runs Markdown quality checks using Super Linter and creates issues
+  Runs Markdown quality checks using markdownlint-cli2 and creates issues
   for violations found across the repository.
 
 on:
+  permissions: {}
   workflow_dispatch:
   schedule:
     - cron: "0 14 * * 1-5" # 2 PM UTC, weekdays only
 
-  # ###############################################################
-  # Override the COPILOT_GITHUB_TOKEN secret usage for the workflow
-  # with a randomly-selected token from a pool of secrets.
-  #
-  # As soon as organization-level billing is offered for Agentic
-  # Workflows, this stop-gap approach will be removed.
-  #
-  # See: /.github/actions/select-copilot-pat/README.md
-  # ###############################################################
-  steps:
-    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      name: Checkout the select-copilot-pat action folder
-      with:
-        persist-credentials: false
-        sparse-checkout: .github/actions/select-copilot-pat
-        sparse-checkout-cone-mode: true
-        fetch-depth: 1
-
-    - id: select-copilot-pat
-      name: Select Copilot token from pool
-      uses: ./.github/actions/select-copilot-pat
-      env:
-        SECRET_0: ${{ secrets.COPILOT_GITHUB_TOKEN }}
-        SECRET_1: ${{ secrets.COPILOT_GITHUB_TOKEN_2 }}
-        SECRET_2: ${{ secrets.COPILOT_GITHUB_TOKEN_3 }}
-        SECRET_3: ${{ secrets.COPILOT_GITHUB_TOKEN_4 }}
-        SECRET_4: ${{ secrets.COPILOT_GITHUB_TOKEN_5 }}
-        SECRET_5: ${{ secrets.COPILOT_GITHUB_TOKEN_6 }}
-        SECRET_6: ${{ secrets.COPILOT_GITHUB_TOKEN_7 }}
-        SECRET_7: ${{ secrets.COPILOT_GITHUB_TOKEN_8 }}
-
 # Don't run scheduled triggers on forked repositories — forks lack the
 # secrets and context required, and scheduled runs would consume the
 # fork owner's minutes.
-if: ${{ !(github.event_name == 'schedule' && github.event.repository.fork) }}
+if: ${{ (!(github.event_name == 'schedule' && github.event.repository.fork)) }}
 
-# Add the pre-activation output of the randomly selected PAT
 jobs:
-  pre-activation:
-    outputs:
-      copilot_pat_number: ${{ steps.select-copilot-pat.outputs.copilot_pat_number }}
-
   super_linter:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: read
-      statuses: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Super-linter
-        uses: super-linter/super-linter@61abc07d755095a68f4987d1c2c3d1d64408f1f9 # v8.5.0
-        id: super-linter
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CREATE_LOG_FILE: "true"
-          LOG_FILE: super-linter.log
-          DEFAULT_BRANCH: main
-          ENABLE_GITHUB_ACTIONS_STEP_SUMMARY: "true"
-          VALIDATE_MARKDOWN: "true"
-          VALIDATE_ALL_CODEBASE: "true"
+      - name: Use Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "lts/*"
 
-      - name: Check for linting issues
-        id: check-results
+      - name: Run markdownlint
         run: |
-          if [ -f "super-linter.log" ] && [ -s "super-linter.log" ]; then
-            if grep -qE "ERROR|WARN|FAIL" super-linter.log; then
-              echo "needs-linting=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "needs-linting=false" >> "$GITHUB_OUTPUT"
-            fi
-          else
-            echo "needs-linting=false" >> "$GITHUB_OUTPUT"
-          fi
+          set +e
+          npx --yes markdownlint-cli2@0.23.3 "**/*.md" > super-linter.log 2>&1
+          lint_exit_code=$?
+          set -e
+          printf '\nmarkdownlint-cli2 exit code: %s\n' "$lint_exit_code" >> super-linter.log
 
       - name: Upload super-linter log
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: super-linter-log
           path: super-linter.log
           retention-days: 7
 
-# Override the COPILOT_GITHUB_TOKEN expression used in the activation job
-engine:
-  id: copilot
-  env:
-    COPILOT_GITHUB_TOKEN: ${{ case(needs.pre_activation.outputs.copilot_pat_number == '0', secrets.COPILOT_GITHUB_TOKEN, needs.pre_activation.outputs.copilot_pat_number == '1', secrets.COPILOT_GITHUB_TOKEN_2, needs.pre_activation.outputs.copilot_pat_number == '2', secrets.COPILOT_GITHUB_TOKEN_3, needs.pre_activation.outputs.copilot_pat_number == '3', secrets.COPILOT_GITHUB_TOKEN_4, needs.pre_activation.outputs.copilot_pat_number == '4', secrets.COPILOT_GITHUB_TOKEN_5, needs.pre_activation.outputs.copilot_pat_number == '5', secrets.COPILOT_GITHUB_TOKEN_6, needs.pre_activation.outputs.copilot_pat_number == '6', secrets.COPILOT_GITHUB_TOKEN_7, needs.pre_activation.outputs.copilot_pat_number == '7', secrets.COPILOT_GITHUB_TOKEN_8, secrets.COPILOT_GITHUB_TOKEN) }}
+model: ${{ vars.GH_AW_MODEL_AGENT_COPILOT || vars.GH_AW_DEFAULT_MODEL_COPILOT || 'gpt-5.6-sol' }}
+
+graders: {}
 
 permissions:
   contents: read
@@ -140,16 +89,35 @@ timeout-minutes: 15
 
 steps:
   - name: Download super-linter log
-    uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+    uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
     with:
       name: super-linter-log
       path: /tmp/gh-aw/
+
+# ###############################################################
+# Select a PAT from the pool and override COPILOT_GITHUB_TOKEN.
+# Run agentic jobs in an isolated `copilot-pat-pool` environment.
+#
+# When org-level billing is available, this will be removed.
+# See `shared/pat_pool.README.md` for more information.
+# ###############################################################
+imports:
+  - uses: shared/pat_pool.md
+    with:
+      environment: copilot-pat-pool
+
+environment: copilot-pat-pool
+
+engine:
+  id: copilot
+  env:
+    COPILOT_GITHUB_TOKEN: ${{ case(needs.pat_pool.outputs.pat_number == '0', secrets.COPILOT_PAT_0, needs.pat_pool.outputs.pat_number == '1', secrets.COPILOT_PAT_1, needs.pat_pool.outputs.pat_number == '2', secrets.COPILOT_PAT_2, needs.pat_pool.outputs.pat_number == '3', secrets.COPILOT_PAT_3, needs.pat_pool.outputs.pat_number == '4', secrets.COPILOT_PAT_4, needs.pat_pool.outputs.pat_number == '5', secrets.COPILOT_PAT_5, needs.pat_pool.outputs.pat_number == '6', secrets.COPILOT_PAT_6, needs.pat_pool.outputs.pat_number == '7', secrets.COPILOT_PAT_7, needs.pat_pool.outputs.pat_number == '8', secrets.COPILOT_PAT_8, needs.pat_pool.outputs.pat_number == '9', secrets.COPILOT_PAT_9, 'NO COPILOT PAT AVAILABLE') }}
 ---
 
 # Markdown Quality Report
 
 You are an expert documentation quality analyst. Your task is to analyze the
-Super Linter Markdown output and create a comprehensive issue report for the
+markdownlint-cli2 output and create a comprehensive issue report for the
 repository maintainers.
 
 ## Context
@@ -217,7 +185,7 @@ Use format: "Markdown Quality Report - [Date] - [X] issues found"
 ## 🔗 References
 
 - [Link to workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
-- [Super Linter Documentation](https://github.com/super-linter/super-linter)
+- [markdownlint-cli2 Documentation](https://github.com/DavidAnson/markdownlint-cli2)
 ```
 
 ## Important Guidelines

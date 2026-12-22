@@ -1,56 +1,64 @@
 # Default owners for everything in the repo
-* @timheuer @dbreshears
+* @webreidi @AbhitejJohn
 
 # Engineering and CI/CD
-/eng/ @ViktorHofer @JanKrivanek
-/.github/workflows/ @ViktorHofer @JanKrivanek
+/eng/ @AbhitejJohn @JanKrivanek
+/.github/workflows/ @AbhitejJohn @JanKrivanek
+/agentic-workflows/ @YuliiaKovalova @JanKrivanek @Evangelink
+/tests/agentic-workflows/ @YuliiaKovalova @JanKrivanek @Evangelink
 
 # msbuild
-/plugins/dotnet-msbuild/ @ViktorHofer @JanKrivanek @dotnet/skills-msbuild-reviewers
-/tests/dotnet-msbuild/ @ViktorHofer @JanKrivanek @dotnet/skills-msbuild-reviewers
+/plugins/dotnet-msbuild/ @dotnet/msbuild @JanKrivanek @YuliiaKovalova
+/tests/dotnet-msbuild/ @dotnet/msbuild @JanKrivanek @YuliiaKovalova
 
 # dotnet (common everyday C#/.NET)
-/plugins/dotnet/skills/csharp-scripts/ @dotnet/run-file @dotnet/skills-csharp-language-reviewers
-/tests/dotnet/csharp-scripts/ @dotnet/run-file @dotnet/skills-csharp-language-reviewers
+/plugins/dotnet/skills/msbuild/ @dotnet/msbuild @JanKrivanek @YuliiaKovalova
+/tests/dotnet/msbuild/ @dotnet/msbuild @JanKrivanek @YuliiaKovalova
+/msbuild-coexistence.experiment.yaml @dotnet/msbuild @JanKrivanek @YuliiaKovalova
+/plugins/dotnet/skills/setup-local-sdk/ @dotnet/roslyn-ide @dotnet/skills-csharp-language-reviewers
+/tests/dotnet/setup-local-sdk/ @dotnet/roslyn-ide @dotnet/skills-csharp-language-reviewers
+/plugins/dotnet/skills/csharp-expert/ @dotnet/roslyn-ide @dotnet/skills-csharp-language-reviewers
+/tests/dotnet/csharp-expert/ @dotnet/roslyn-ide @dotnet/skills-csharp-language-reviewers
+/csharp-expert-coexistence.experiment.yaml @dotnet/roslyn-ide @dotnet/skills-csharp-language-reviewers
+/csharp-expert-coexistence.claude.experiment.yaml @dotnet/roslyn-ide @dotnet/skills-csharp-language-reviewers
+/csharp-refactoring-coexistence.experiment.yaml @dotnet/roslyn-ide @dotnet/skills-csharp-language-reviewers
+/csharp-refactoring-coexistence.claude.experiment.yaml @dotnet/roslyn-ide @dotnet/skills-csharp-language-reviewers
 
+/plugins/dotnet/skills/csharp-refactoring/ @dotnet/roslyn-ide @dotnet/skills-csharp-language-reviewers
+/tests/dotnet/csharp-refactoring/ @dotnet/roslyn-ide @dotnet/skills-csharp-language-reviewers
+/plugins/dotnet/skills/dotnet-breaking-changes/ @dotnet/roslyn-ide @dotnet/skills-csharp-language-reviewers
+/tests/dotnet/dotnet-breaking-changes/ @dotnet/roslyn-ide @dotnet/skills-csharp-language-reviewers
 /plugins/dotnet/lsp.json @dotnet/roslyn-ide @dotnet/skills-csharp-language-reviewers
 
-/plugins/dotnet/skills/dotnet-pinvoke/ @dotnet/appmodel @dotnet/skills-csharp-language-reviewers
-/tests/dotnet/dotnet-pinvoke/ @dotnet/appmodel @dotnet/skills-csharp-language-reviewers
+# dotnet-advanced (advanced .NET development skills)
+/plugins/dotnet-advanced/skills/csharp-scripts/ @dotnet/run-file @dotnet/skills-csharp-language-reviewers
+/tests/dotnet-advanced/csharp-scripts/ @dotnet/run-file @dotnet/skills-csharp-language-reviewers
 
-/plugins/dotnet/skills/nuget-trusted-publishing/ @lewing @kartheekp-ms @dotnet/skills-csharp-language-reviewers
-/tests/dotnet/nuget-trusted-publishing/ @lewing @kartheekp-ms @dotnet/skills-csharp-language-reviewers
+/plugins/dotnet-advanced/skills/dotnet-pinvoke/ @dotnet/appmodel @dotnet/skills-csharp-language-reviewers
+/tests/dotnet-advanced/dotnet-pinvoke/ @dotnet/appmodel @dotnet/skills-csharp-language-reviewers
 
-/plugins/dotnet/agents/optimizing-dotnet-performance.agent.md @dotnet/appmodel
+/plugins/dotnet-advanced/skills/nuget-trusted-publishing/ @lewing @kartheekp-ms @dotnet/skills-csharp-language-reviewers
+/tests/dotnet-advanced/nuget-trusted-publishing/ @lewing @kartheekp-ms @dotnet/skills-csharp-language-reviewers
 
-/plugins/dotnet-ai/skills/mcp-csharp-create/ @leslierichardson95 @mikekistler
-/tests/dotnet-ai/mcp-csharp-create/ @leslierichardson95 @mikekistler
-
-/plugins/dotnet-ai/skills/mcp-csharp-debug/ @leslierichardson95 @mikekistler
-/tests/dotnet-ai/mcp-csharp-debug/ @leslierichardson95 @mikekistler
-
-/plugins/dotnet-ai/skills/mcp-csharp-publish/ @leslierichardson95 @mikekistler
-/tests/dotnet-ai/mcp-csharp-publish/ @leslierichardson95 @mikekistler
-
-/plugins/dotnet-ai/skills/mcp-csharp-test/ @leslierichardson95 @mikekistler
-/tests/dotnet-ai/mcp-csharp-test/ @leslierichardson95 @mikekistler
+/plugins/dotnet-advanced/skills/vectorization/ @jeffschw @artl93
+/tests/dotnet-advanced/vectorization/ @jeffschw @artl93
 
 # dotnet-upgrade (migrating and upgrading .NET projects)
 /plugins/dotnet-upgrade/skills/thread-abort-migration/ @dotnet/appmodel @dotnet/skills-upgrade-reviewers
 /tests/dotnet-upgrade/thread-abort-migration/ @dotnet/appmodel @dotnet/skills-upgrade-reviewers
 
-/plugins/dotnet-upgrade/skills/migrate-nullable-references/ @danmoseley @agocke @dotnet/skills-upgrade-reviewers
-/tests/dotnet-upgrade/migrate-nullable-references/ @danmoseley @agocke @dotnet/skills-upgrade-reviewers
+/plugins/dotnet-upgrade/skills/migrate-nullable-references/ @agocke @dotnet/skills-upgrade-reviewers
+/tests/dotnet-upgrade/migrate-nullable-references/ @agocke @dotnet/skills-upgrade-reviewers
 
 /plugins/dotnet-upgrade/skills/dotnet-aot-compat/ @agocke @dotnet/appmodel @dotnet/skills-upgrade-reviewers
 /tests/dotnet-upgrade/dotnet-aot-compat/ @agocke @dotnet/appmodel @dotnet/skills-upgrade-reviewers
 
-/plugins/dotnet-upgrade/skills/migrate-dotnet9-to-dotnet10/ @danmoseley @dotnet/compat
-/tests/dotnet-upgrade/migrate-dotnet9-to-dotnet10/ @danmoseley @dotnet/compat
-/plugins/dotnet-upgrade/skills/migrate-dotnet10-to-dotnet11/ @danmoseley @dotnet/compat
-/tests/dotnet-upgrade/migrate-dotnet10-to-dotnet11/ @danmoseley @dotnet/compat
-/plugins/dotnet-upgrade/skills/migrate-dotnet8-to-dotnet9/ @danmoseley @dotnet/compat
-/tests/dotnet-upgrade/migrate-dotnet8-to-dotnet9/ @danmoseley @dotnet/compat
+/plugins/dotnet-upgrade/skills/migrate-dotnet9-to-dotnet10/ @dotnet/compat
+/tests/dotnet-upgrade/migrate-dotnet9-to-dotnet10/ @dotnet/compat
+/plugins/dotnet-upgrade/skills/migrate-dotnet10-to-dotnet11/ @dotnet/compat
+/tests/dotnet-upgrade/migrate-dotnet10-to-dotnet11/ @dotnet/compat
+/plugins/dotnet-upgrade/skills/migrate-dotnet8-to-dotnet9/ @dotnet/compat
+/tests/dotnet-upgrade/migrate-dotnet8-to-dotnet9/ @dotnet/compat
 
 # dotnet-diag (perf investigations, debugging, incident analysis)
 /plugins/dotnet-diag/skills/analyzing-dotnet-performance/ @dotnet/dotnet-diag @dotnet/skills-diag-reviewers
@@ -81,35 +89,36 @@
 /plugins/dotnet-ai/skills/technology-selection/ @luisquintanilla @artl93
 /tests/dotnet-ai/technology-selection/ @luisquintanilla @artl93
 
-# dotnet-aspnet (ASP.NET Core web development)
-/plugins/dotnet-aspnet/ @dotnet/aspnet
-/tests/dotnet-aspnet/ @dotnet/aspnet
+# dotnet-aspnetcore (ASP.NET Core web development)
+/plugins/dotnet-aspnetcore/ @dotnet/aspnet
+/tests/dotnet-aspnetcore/ @dotnet/aspnet
 
 # dotnet-blazor (Blazor component and app development)
 /plugins/dotnet-blazor/ @dotnet/aspnet
 /tests/dotnet-blazor/ @dotnet/aspnet
 
+# Syncfusion Blazor Toolkit install skill
+/plugins/dotnet-blazor/skills/syncfusion-blazor-toolkit-install/ @dotnet/aspnetcore-syncfusion-vendors @dotnet/aspnet
+/tests/dotnet-blazor/syncfusion-blazor-toolkit-install/ @dotnet/aspnetcore-syncfusion-vendors @dotnet/aspnet
+
+# dotnet-winforms (Windows Forms development)
+/plugins/dotnet-winforms/ @KlausLoeffelmann @AbhitejJohn
+/tests/dotnet-winforms/ @KlausLoeffelmann @AbhitejJohn
+
 # dotnet-data (data access, Entity Framework)
 /plugins/dotnet-data/skills/optimizing-ef-core-queries/ @dotnet/efteam @dotnet/skills-data-reviewers
 /tests/dotnet-data/optimizing-ef-core-queries/ @dotnet/efteam @dotnet/skills-data-reviewers
+
+/plugins/dotnet-data/skills/create-datadriven-aspnetcore/ @JakeRadMSFT @dotnet/skills-data-reviewers
+/tests/dotnet-data/create-datadriven-aspnetcore/ @JakeRadMSFT @dotnet/skills-data-reviewers
 
 # dotnet-test (everything testing related)
 /plugins/dotnet-test/ @dotnet/dotnet-testing
 /tests/dotnet-test/ @dotnet/dotnet-testing
 
-# dotnet-experimental (skills under active evaluation)
-/plugins/dotnet-experimental/plugin.json @JanKrivanek @ViktorHofer @Evangelink @ManishJayaswal @AbhitejJohn
-
-# dotnet-experimental-tests (everything experimental test related)
-
-/plugins/dotnet-experimental/skills/exp-test-maintainability/ @dotnet/dotnet-testing
-/tests/dotnet-experimental/exp-test-maintainability/ @dotnet/dotnet-testing
-
-/plugins/dotnet-experimental/skills/exp-mock-usage-analysis/ @dotnet/dotnet-testing
-/tests/dotnet-experimental/exp-mock-usage-analysis/ @dotnet/dotnet-testing
-
-/plugins/dotnet-experimental/skills/exp-simd-vectorization/ @jeffschw @artl93
-/tests/dotnet-experimental/exp-simd-vectorization/ @jeffschw @artl93
+# dotnet-test-migration (test framework/platform migration)
+/plugins/dotnet-test-migration/ @dotnet/dotnet-testing
+/tests/dotnet-test-migration/ @dotnet/dotnet-testing
 
 # dotnet-maui
 /plugins/dotnet-maui/ @Redth @jfversluis @dotnet/skills-maui-reviewers
@@ -139,9 +148,5 @@
 /tests/dotnet-nuget/ @dotnet/area-infrastructure-libraries @kartheekp-ms
 
 # dotnet11 (.NET 11 new APIs and language features)
-/plugins/dotnet11/ @ManishJayaswal @JanKrivanek @ViktorHofer
-/tests/dotnet11/ @ManishJayaswal @JanKrivanek @ViktorHofer
-
-/plugins/dotnet11/skills/system-text-json-net11/ @ManishJayaswal @JanKrivanek @ViktorHofer
-/tests/dotnet11/system-text-json-net11/ @ManishJayaswal @JanKrivanek @ViktorHofer
-
+/plugins/dotnet11/ @adamsitnik @dotnet/skills-csharp-language-reviewers
+/tests/dotnet11/ @adamsitnik @dotnet/skills-csharp-language-reviewers

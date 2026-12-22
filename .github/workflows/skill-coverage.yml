@@ -11,7 +11,12 @@ on:
     types: [created]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event.issue.number || github.ref }}
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'issue_comment' &&
+    !(github.event.comment.body == '/skill-coverage' ||
+    startsWith(github.event.comment.body, '/skill-coverage ') ||
+    startsWith(github.event.comment.body, '/skill-coverage\n')) &&
+    format('ignored-{0}', github.run_id) || github.event.pull_request.number || github.event.issue.number || github.ref }}
   cancel-in-progress: true
 
 permissions: {}
@@ -112,7 +117,7 @@ jobs:
       # Checkout the default branch for trusted tooling (Measure-SkillCoverage.ps1),
       # then fetch the PR head into a separate worktree so untrusted code is never executed.
       - name: Checkout base branch (trusted tooling)
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
           persist-credentials: false
 
@@ -237,6 +242,11 @@ jobs:
 
               foreach ($r in $reports) {
                 $allJson += $r
+                if ($r.coverageMode -eq 'consumer') {
+                  $summary += "| :information_source: | ``$($r.plugin)`` | ``$($r.skill)`` | - | **N/A (reference-only)** |"
+                  continue
+                }
+
                 $pct = $r.summary.percentage
                 $icon = if ($pct -ge 80) { ':white_check_mark:' }
                         elseif ($pct -ge 50) { ':warning:' }
@@ -264,7 +274,7 @@ jobs:
           # Add uncovered items details if any
           $uncoveredDetails = @()
           foreach ($r in $allJson) {
-            if ($r.uncovered.Count -gt 0) {
+            if ($r.coverageMode -ne 'consumer' -and $r.uncovered.Count -gt 0) {
               $uncoveredDetails += "<details><summary>Uncovered: <code>$($r.plugin)/$($r.skill)</code></summary>"
               $uncoveredDetails += ''
               foreach ($u in $r.uncovered) {
@@ -288,7 +298,7 @@ jobs:
 
       - name: Upload coverage report
         if: steps.detect.outputs.count != '0'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: coverage-report
           path: coverage-report.md
@@ -311,7 +321,7 @@ jobs:
 
     steps:
       - name: Download coverage report
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: coverage-report
 

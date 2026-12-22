@@ -1,56 +1,172 @@
-# Unified evaluation workflow for all PRs (same-repo and fork) and scheduled runs.
+# Unified evaluation workflow for same-repository PRs and scheduled runs.
+# Fork PRs receive secretless status/discovery only; PAT-backed evaluation is
+# disabled until a maintainer promotes the change to a trusted repository branch.
 #
-# IMPORTANT: The /evaluate command uses the `issue_comment` trigger, which
-# ALWAYS runs the workflow YAML from the default branch (main), NOT from the
-# PR branch. Changes to this file in a PR will not take effect until merged.
-# The skill-validator binary IS built from the PR branch for same-repo PRs,
-# so eng/skill-validator/ changes are tested before merge.
+# IMPORTANT: The /evaluate command runs the workflow YAML from the default
+# branch (main), NOT from the PR branch, for every trigger below (issue_comment,
+# pull_request_review, pull_request_target, workflow_dispatch). Changes to this
+# file in a PR will not take effect until merged. The Vally harness runs the
+# target content checked out from the gate-bound commit, so skill, agent, and
+# eval.yaml changes are evaluated before merge.
 #
-# For PRs (same-repo and fork):
+# For same-repository PRs:
 #   - On PR open/sync, the `pr-status` job posts an initial commit status:
 #     - "success" if no skills changed (required check passes immediately)
-#     - "pending" if skills changed (maintainer must post /evaluate to trigger)
-#   - When a maintainer posts "/evaluate" on the PR, the `gate` job validates
-#     permissions and triggers the full evaluation pipeline.
+#     - "pending" if skills changed (maintainer must trigger /evaluate)
+#   - A maintainer triggers evaluation one of two ways; both bind the run to a
+#     SPECIFIC reviewed commit:
+#     1. Recommended: submit a PR review ("Files changed" -> "Review changes")
+#        whose body contains /evaluate. The run is bound to review.commit_id --
+#        the exact commit reviewed -- with no SHA to copy.
+#     2. Comment "/evaluate <sha>" in the PR conversation. The conversation
+#        comment payload carries no commit id, so an explicit SHA is REQUIRED;
+#        a bare /evaluate only posts guidance. The SHA must belong to the PR.
+#   - The `gate` job validates permissions AND resolves/validates the bound
+#     commit; no downstream job re-reads the live branch head.
 #
 # For scheduled runs:
-#   - Runs daily, evaluates all plugins with skills and tests.
+#   - Runs daily, evaluates all plugins with skill or custom-agent evals.
 #
-# Security model for fork PRs:
-#   - Workflow YAML: always from the default branch (enforced by issue_comment
-#     and pull_request_target triggers)
-#   - Validator binary: built from the default branch (fork PRs) or PR branch
-#     (same-repo PRs, selected via needs.gate.outputs.is_fork in the ref: expression)
-#   - Skill/test content: checked out from the fork PR (untrusted data, read-only)
-#   - Secret access: only users with write+ permission can trigger evaluation
+# Model for fork PRs:
+#   - Workflow YAML: always from the default branch (enforced by the
+#     issue_comment / pull_request_review / pull_request_target triggers)
+#   - Skill/test content: inspected only by secretless status/discovery jobs
+#   - PAT-backed evaluation is skipped because eval setup commands and agent
+#     tools are controlled by the PR content
+#   - A maintainer must review and promote the change to a trusted repository
+#     branch before running the full evaluation
 name: evaluation
 
+# For a triage/manual single-PR dispatch, surface the PR + head in the run name.
+# This run name also doubles as the idempotency key the PR-triage worker matches
+# on (eval_run_exists_for_head in pr-triage-act.sh): a workflow_dispatch run's
+# head_sha is the default branch — not the PR head — so the run name is how the
+# worker recognises that an evaluation has already been dispatched for this head.
+# Scheduled runs are tagged "schedule: <profile>" so the skip guard (and the
+# Actions UI) can tell the per-day model profiles apart; each cron runs a
+# different profile and must not suppress the others. For all other events the
+# expression yields '' and GitHub uses the default name.
+run-name: "${{ inputs.pr_number != '' && format('Evaluate PR #{0} @ {1}', inputs.pr_number, inputs.head_sha) || (github.event.schedule == '0 7 * * 1,3,5' && 'schedule: default') || (github.event.schedule == '0 7 * * 2,6' && 'schedule: mid') || (github.event.schedule == '0 7 * * 4' && 'schedule: focus') || (github.event.schedule == '0 7 * * 0' && 'schedule: newer') || '' }}"
+
 on:
-  # Manual trigger for one-off deploys (e.g., AGENTVIZ SPA update) and
-  # targeted re-runs of a single plugin without committing to main.
+  # Manual trigger for one-off deploys (e.g., AGENTVIZ SPA update),
+  # targeted re-runs of a single plugin, and explicit dashboard-data publishes.
+  # The pr_number/head_sha inputs are also the PR-triage worker's entry point:
+  # the worker dispatches this workflow directly (workflow_dispatch is exempt
+  # from GitHub's GITHUB_TOKEN recursion guard) instead of relying on the
+  # `evaluate-now` label, which never fires when applied by the bot.
   workflow_dispatch:
     inputs:
       plugin:
-        description: "Specific plugin to evaluate (leave blank for all)"
+        description: "Plugin or agentic-workflows collection to evaluate (leave blank for all)"
         type: string
         required: false
+      pr_number:
+        description: "PR number to evaluate. Routes the dispatch through the gate/PR pipeline instead of a full/plugin run."
+        type: string
+        required: false
+      head_sha:
+        description: "Short head SHA of the PR (used for the run name and triage idempotency). The gate resolves this exact commit -- it does NOT re-read the live branch head."
+        type: string
+        required: false
+      matrix_profile:
+        description: "Cross-family executor model matrix per IMPACT-ANALYSIS.md §10; judge-only replay uses rejudge_run_ids instead of an executor matrix."
+        type: choice
+        required: false
+        default: default
+        options:
+          - default
+          - mid
+          - sol
+          - focus
+          - full
+          - newer
+          - fusion
+          - fusion-remaining
+      publish_eval_data:
+        description: "Publish generated evaluation data to the shared dashboard. Only allowed for manual runs on main without a PR number."
+        type: boolean
+        required: false
+        default: false
+      rejudge_run_ids:
+        description: "Judge only: comma-separated completed evaluation run IDs with saved artifacts (no executors)."
+        type: string
+        required: false
+      rejudge_artifact:
+        description: "Judge only: exact artifact name for a small pilot; leave blank to replay all artifacts in the selected runs."
+        type: string
+        required: false
+      rejudge_executor_prefix:
+        description: "Judge only: model suffix prefix to select artifacts in all mode (default gpt-; blank selects all models)."
+        type: string
+        required: false
+        default: gpt-
+      rejudge_original:
+        description: "Judge only: current original judge regenerated from saved executor evidence."
+        type: string
+        required: false
+        default: claude-haiku-4.5
+      rejudge_candidate:
+        description: "Judge only: current candidate judge regenerated from the same saved executor evidence."
+        type: string
+        required: false
+        default: claude-haiku-5.5
 
   # Same-repo PRs: post initial status
   pull_request:
 
-  # Fork PRs: post initial status (runs from base branch for security)
+  # Fork PRs: post initial status (runs from base branch for security).
+  # Also receives `labeled` events: a human applying the `evaluate-now` label
+  # is one entry point into this pipeline (alongside `/evaluate`). The triage
+  # worker runs as github-actions[bot] and cannot use the label (label events
+  # emitted by GITHUB_TOKEN do not start workflows), so it uses the
+  # workflow_dispatch pr_number input above instead.
   pull_request_target:
+    types: [opened, synchronize, reopened, labeled]
 
-  # /evaluate command trigger
+  # /evaluate command trigger (PR conversation comment). This payload carries
+  # NO commit id, so the gate REQUIRES an explicit `/evaluate <sha>` here and
+  # binds the run to that exact commit (never the live branch head).
   issue_comment:
     types: [created]
 
-  # Daily scheduled evaluation
+  # /evaluate submitted inside a PR review ("Files changed" -> "Review changes"
+  # -> Submit review). Unlike issue_comment, this payload carries
+  # review.commit_id -- the exact commit the review was submitted against -- so
+  # the gate binds evaluation to that SHA atomically, with no live re-resolution.
+  # This is the recommended human entry point: the SHA is filled in for the
+  # reviewer automatically. Runs from the default branch with secrets, like
+  # issue_comment/pull_request_target (only the `pull_request` event is
+  # secret-restricted on forks).
+  pull_request_review:
+    types: [submitted]
+
+  # Weekly cadence — one profile per day, keyed off the exact cron string via
+  # github.event.schedule (see the find-skills step). Deterministic on re-run.
+  #   Mon/Wed/Fri -> default (claude-sonnet-5.5 + gpt-6-luna; scheduled runs also add auto/Fusion High)
+  #   Tue/Sat     -> mid     (claude-haiku-4.5, mai-code-2-flash, gpt-5.3-codex)
+  #   Thu         -> focus   (gpt-6.1-sol, gpt-6.1-terra)
+  #   Sun         -> newer    (claude-opus-5.5, gemini-4-neon)
   schedule:
-    - cron: '0 0 * * *'  # Once daily at midnight UTC
+    - cron: '0 7 * * 1,3,5'  # default models (Mon/Wed/Fri)
+    - cron: '0 7 * * 2,6'    # cheap/mid models (Tue/Sat)
+    - cron: '0 7 * * 4'      # focus models (Thu)
+    - cron: '0 7 * * 0'      # frontier/newer models (Sun)
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'issue_comment' && (startsWith(github.event.comment.body, '/evaluate') && format('eval-{0}', github.event.issue.number) || format('eval-noop-{0}-{1}', github.event.issue.number, github.event.comment.id)) || (github.event_name == 'pull_request' && format('eval-status-{0}', github.event.pull_request.number) || (github.event_name == 'pull_request_target' && format('eval-fork-status-{0}', github.event.pull_request.number) || github.run_id)) }}
+  # Every /evaluate entry point (comment, review, the `evaluate-now` label, and
+  # the triage worker's workflow_dispatch) gets a UNIQUE group -- keyed by
+  # github.run_id -- so its `gate` job always starts immediately and can
+  # acknowledge the request and post feedback. Duplicate evaluations for the
+  # same PR are then reduced by a best-effort single-flight step in the gate
+  # (it defers to an in-flight run on the same commit and supersedes an older
+  # run on a stale commit); the concurrency primitive cannot express this
+  # because it can't compare the bound commit across runs. A separate job-level
+  # concurrency on the gate caps cheap gate fan-out per PR. Only the lightweight
+  # status-posting runs stay grouped per-PR so a new push cancels a stale run.
+  group: ${{ github.workflow }}-${{ (github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/evaluate')) && format('eval-{0}-{1}', github.event.issue.number, github.run_id) || (github.event_name == 'pull_request_review' && startsWith(github.event.review.body, '/evaluate')) && format('eval-{0}-{1}', github.event.pull_request.number, github.run_id) || (github.event_name == 'pull_request_target' && github.event.action == 'labeled' && github.event.label.name == 'evaluate-now') && format('eval-{0}-{1}', github.event.pull_request.number, github.run_id) || (github.event_name == 'workflow_dispatch' && inputs.pr_number != '') && format('eval-{0}-{1}', inputs.pr_number, github.run_id) || (github.event_name == 'issue_comment' && format('eval-noop-{0}-{1}', github.event.issue.number, github.event.comment.id)) || (github.event_name == 'pull_request_review' && format('eval-noop-review-{0}-{1}', github.event.pull_request.number, github.event.review.id)) || (github.event_name == 'pull_request' && format('eval-status-{0}', github.event.pull_request.number)) || (github.event_name == 'pull_request_target' && format('eval-fork-status-{0}', github.event.pull_request.number)) || github.run_id }}
+  # /evaluate runs use a unique group (above), so this never interrupts an
+  # evaluation; it only lets a new push cancel a stale per-PR status run.
   cancel-in-progress: true
 
 env:
@@ -81,7 +197,7 @@ jobs:
       statuses: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -93,19 +209,57 @@ jobs:
           $base = "${{ github.event.pull_request.base.sha }}"
           $head = "${{ github.event.pull_request.head.sha }}"
           $mergeBase = git merge-base $base $head
-          $changedFiles = git diff --name-only --diff-filter=ACMR $mergeBase $head
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace("$mergeBase")) {
+            throw "Could not determine a merge base for '$base' and '$head'."
+          }
+          # Keep deleted paths in change classification so deletions from
+          # surviving targets still require evaluation.
+          $infraCandidateFiles = @(git diff --no-renames --name-only --diff-filter=ACMRD $mergeBase $head)
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not enumerate infrastructure changes for '$mergeBase..$head'."
+          }
+          $changedManifestPlugins = @($infraCandidateFiles |
+            ForEach-Object {
+              if ($_ -match '^plugins/([^/]+)/plugin\.json$') {
+                $Matches[1]
+              }
+            } |
+            Where-Object { $_ } |
+            Sort-Object -Unique)
+          $helperPath = Join-Path $PWD "eng/evaluation/change-classification.ps1"
+          if (Test-Path $helperPath) {
+            . $helperPath
+            $manifestChanges = @(Get-PluginManifestChanges `
+              -ChangedFiles $infraCandidateFiles -BaseCommit $mergeBase -HeadCommit $head)
+            $changedManifestPlugins = @($manifestChanges |
+              Where-Object { $_.Kind -eq "Behavior" } |
+              Select-Object -ExpandProperty Plugin)
+          } else {
+            Write-Warning "The manifest change classifier is missing; treating every root manifest edit as a behavior change."
+          }
 
-          $hasSkillChanges = $changedFiles |
-            Where-Object { $_ -match '^(plugins/[^/]+/skills|tests/[^/]+)/[^/]+/' } |
+          $hasSkillChanges = $infraCandidateFiles |
+            Where-Object { $_ -match '^(?:plugins/[^/]+/skills/[^/]+/|plugins/[^/]+/(?:[^/]+/)*[^/]+\.agent\.md$|tests/[^/]+/[^/]+/|tests/agentic-workflows/|agentic-workflows/|\.github/graders/)' } |
             Select-Object -First 1
+          if ($changedManifestPlugins.Count -gt 0) {
+            $hasSkillChanges = $true
+          }
 
-          # Skill-validator and evaluation pipeline changes need evaluation.
-          # Documentation files under src/ don't affect evaluation.
-          $hasInfraChanges = $changedFiles |
+          # Evaluation pipeline changes need a re-eval. The native custom-agent
+          # lane executes eng/skill-validator/src, so changes there are evaluator
+          # infrastructure changes. Documentation files don't affect evaluation.
+          $hasInfraChanges = $infraCandidateFiles |
             Where-Object {
-              ($_ -match '^eng/skill-validator/' -and $_ -notmatch '^eng/skill-validator/src/(README\.md|docs/)') -or
               ($_ -match '^eng/vally-adapter/') -or
-              $_ -match '^\.github/workflows/(evaluation|vally-evaluation)\.yml$'
+              ($_ -match '^eng/evaluation-tools/') -or
+              ($_ -match '^eng/run-skill-evals\.sh$') -or
+              ($_ -match '^eng/evaluation/(?:change-classification|find-targets|path-safety|workflow-targets)\.ps1$') -or
+              ($_ -match '^eng/evaluation/nuget\.config$') -or
+              ($_ -match '^eng/skill-validator/src/') -or
+              ($_ -match '^eng/skill-validator/Directory\.Build\.props$') -or
+              ($_ -match '^global\.json$') -or
+              ($_ -match '^dotnet-skills\.experiment\.yaml$') -or
+              $_ -match '^\.github/workflows/(evaluation|evaluation-run)\.yml$'
             } |
             Select-Object -First 1
 
@@ -121,10 +275,10 @@ jobs:
         run: |
           if [[ "${{ steps.discover.outputs.needs_eval }}" == "true" ]]; then
             STATE="pending"
-            DESC="Post /evaluate to trigger evaluation"
+            DESC="Submit a review with /evaluate, or comment /evaluate ${{ github.event.pull_request.head.sha }}"
           else
             STATE="success"
-            DESC="No skills to evaluate"
+            DESC="No skills or agents to evaluate"
           fi
 
           gh api "repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
@@ -137,6 +291,8 @@ jobs:
   fork-pr-status:
     if: >-
       github.event_name == 'pull_request_target' &&
+      github.event.action != 'labeled' &&
+      github.event.action != 'unlabeled' &&
       github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     permissions:
@@ -144,7 +300,7 @@ jobs:
       statuses: write
     steps:
       - name: Checkout base branch
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
@@ -160,17 +316,54 @@ jobs:
           $base = "${{ github.event.pull_request.base.sha }}"
           $head = "FETCH_HEAD"
           $mergeBase = git merge-base $base $head
-          $changedFiles = git diff --name-only --diff-filter=ACMR $mergeBase $head
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace("$mergeBase")) {
+            throw "Could not determine a merge base for '$base' and '$head'."
+          }
+          # Keep deleted paths in change classification so deletions from
+          # surviving targets still require evaluation.
+          $infraCandidateFiles = @(git diff --no-renames --name-only --diff-filter=ACMRD $mergeBase $head)
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not enumerate infrastructure changes for '$mergeBase..$head'."
+          }
+          $changedManifestPlugins = @($infraCandidateFiles |
+            ForEach-Object {
+              if ($_ -match '^plugins/([^/]+)/plugin\.json$') {
+                $Matches[1]
+              }
+            } |
+            Where-Object { $_ } |
+            Sort-Object -Unique)
+          $helperPath = Join-Path $PWD "eng/evaluation/change-classification.ps1"
+          if (Test-Path $helperPath) {
+            . $helperPath
+            $manifestChanges = @(Get-PluginManifestChanges `
+              -ChangedFiles $infraCandidateFiles -BaseCommit $mergeBase -HeadCommit $head)
+            $changedManifestPlugins = @($manifestChanges |
+              Where-Object { $_.Kind -eq "Behavior" } |
+              Select-Object -ExpandProperty Plugin)
+          } else {
+            Write-Warning "The manifest change classifier is missing; treating every root manifest edit as a behavior change."
+          }
 
-          $hasSkillChanges = $changedFiles |
-            Where-Object { $_ -match '^(plugins/[^/]+/skills|tests/[^/]+)/[^/]+/' } |
+          $hasSkillChanges = $infraCandidateFiles |
+            Where-Object { $_ -match '^(?:plugins/[^/]+/skills/[^/]+/|plugins/[^/]+/(?:[^/]+/)*[^/]+\.agent\.md$|tests/[^/]+/[^/]+/|tests/agentic-workflows/|agentic-workflows/|\.github/graders/)' } |
             Select-Object -First 1
+          if ($changedManifestPlugins.Count -gt 0) {
+            $hasSkillChanges = $true
+          }
 
-          $hasInfraChanges = $changedFiles |
+          $hasInfraChanges = $infraCandidateFiles |
             Where-Object {
-              ($_ -match '^eng/skill-validator/' -and $_ -notmatch '^eng/skill-validator/src/(README\.md|docs/)') -or
               ($_ -match '^eng/vally-adapter/') -or
-              $_ -match '^\.github/workflows/(evaluation|vally-evaluation)\.yml$'
+              ($_ -match '^eng/evaluation-tools/') -or
+              ($_ -match '^eng/run-skill-evals\.sh$') -or
+              ($_ -match '^eng/evaluation/(?:change-classification|find-targets|path-safety|workflow-targets)\.ps1$') -or
+              ($_ -match '^eng/evaluation/nuget\.config$') -or
+              ($_ -match '^eng/skill-validator/src/') -or
+              ($_ -match '^eng/skill-validator/Directory\.Build\.props$') -or
+              ($_ -match '^global\.json$') -or
+              ($_ -match '^dotnet-skills\.experiment\.yaml$') -or
+              $_ -match '^\.github/workflows/(evaluation|evaluation-run)\.yml$'
             } |
             Select-Object -First 1
 
@@ -185,11 +378,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if [[ "${{ steps.discover.outputs.needs_eval }}" == "true" ]]; then
-            STATE="pending"
-            DESC="Fork PR — post /evaluate to trigger evaluation"
+            STATE="failure"
+            DESC="Fork PR evaluation requires a trusted branch"
           else
             STATE="success"
-            DESC="No skills to evaluate"
+            DESC="No skills or agents to evaluate"
           fi
 
           gh api "repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
@@ -200,67 +393,428 @@ jobs:
 
   # ==========================================================================
   # GATE JOB
-  # Validate /evaluate command: must be on a PR from a user with write+ permissions.
+  # Validate the evaluation trigger AND bind the run to one specific commit
+  # (never the live branch head). Four entry points:
+  #   1. /evaluate comment (issue_comment) -- original human path. Carries NO
+  #      commit id, so it REQUIRES an explicit "/evaluate <sha>" that belongs to
+  #      the PR; a bare /evaluate only posts guidance.
+  #   2. /evaluate review (pull_request_review submitted) -- recommended human
+  #      path. Bound to review.commit_id, the exact commit reviewed.
+  #   3. evaluate-now label (pull_request_target labeled) -- a human applying
+  #      the label (the bot cannot: GITHUB_TOKEN label events don't start runs).
+  #      Bound to the head SHA in the label event payload.
+  #   4. workflow_dispatch with pr_number -- the pr-triage worker's path. It runs
+  #      as github-actions[bot] and dispatches this workflow directly, since
+  #      workflow_dispatch is exempt from the GITHUB_TOKEN recursion guard. Bound
+  #      to the worker's observed head SHA (resolved from short to full).
+  # All must come from a trusted actor (write+ on the repo, or the workflow's
+  # own github-actions[bot] identity for paths 3 and 4).
   # ==========================================================================
   gate:
     if: >-
-      github.event.issue.pull_request &&
-      startsWith(github.event.comment.body, '/evaluate')
+      inputs.rejudge_run_ids == '' &&
+      (
+      (github.event.issue.pull_request &&
+       startsWith(github.event.comment.body, '/evaluate'))
+      ||
+      (github.event_name == 'pull_request_review' &&
+       github.event.action == 'submitted' &&
+       startsWith(github.event.review.body, '/evaluate'))
+      ||
+      (github.event_name == 'pull_request_target' &&
+       github.event.action == 'labeled' &&
+       github.event.label.name == 'evaluate-now')
+      ||
+      (github.event_name == 'workflow_dispatch' &&
+       inputs.pr_number != '')
+      )
     runs-on: ubuntu-latest
+    # Cap concurrent gate jobs per PR: a burst of /evaluate comments cannot fan
+    # out into unbounded runners. The gate is cheap (permission check + bind);
+    # the expensive discover/evaluate jobs are NOT in this group and are
+    # single-flighted separately, so this never interrupts a running evaluation
+    # -- it only coalesces a flood of cheap gate jobs down to one per PR.
+    # Trade-off: GitHub keeps a single pending job per group, so a third
+    # /evaluate arriving while one gate runs and one is pending cancels the
+    # pending one. The queue only ever holds cheap gates (seconds), never a
+    # running evaluation, so the window is small; and the surviving gate still
+    # evaluates the newest commit, so no request is lost -- only the middle
+    # request of a same-PR burst misses its own acknowledgement.
+    concurrency:
+      group: "${{ github.workflow }}-gate-${{ (github.event_name == 'issue_comment') && github.event.issue.number || (github.event_name == 'pull_request_review' || github.event_name == 'pull_request_target') && github.event.pull_request.number || (github.event_name == 'workflow_dispatch') && inputs.pr_number || github.run_id }}"
+      cancel-in-progress: false
     permissions:
       contents: read
       pull-requests: write
       statuses: write
       issues: write
+      # gh run cancel (single-flight: supersede a stale in-flight run)
+      actions: write
     outputs:
       head_sha: ${{ steps.pr.outputs.head_sha }}
       base_sha: ${{ steps.pr.outputs.base_sha }}
       pr_number: ${{ steps.pr.outputs.pr_number }}
       is_fork: ${{ steps.pr.outputs.is_fork }}
+      # 'true' only when a specific commit was bound and validated. A bare
+      # /evaluate (comment path, no SHA) sets this 'false' so downstream jobs
+      # skip and the gate only posts guidance.
+      should_eval: ${{ steps.pr.outputs.should_eval }}
     steps:
-      - name: Check commenter permissions
+      - name: Check actor permissions
         id: perms
         env:
           GH_TOKEN: ${{ github.token }}
+          COMMENT_ACTOR: ${{ github.event.comment.user.login }}
+          REVIEW_ACTOR: ${{ github.event.review.user.login }}
+          SENDER_ACTOR: ${{ github.event.sender.login }}
         run: |
-          PERMISSION=$(gh api "repos/${{ github.repository }}/collaborators/${{ github.event.comment.user.login }}/permission" --jq '.permission')
-          echo "Commenter ${{ github.event.comment.user.login }} has permission: $PERMISSION"
+          if [[ "${{ github.event_name }}" == "issue_comment" ]]; then
+            ACTOR="$COMMENT_ACTOR"
+          elif [[ "${{ github.event_name }}" == "pull_request_review" ]]; then
+            ACTOR="$REVIEW_ACTOR"
+          else
+            ACTOR="$SENDER_ACTOR"
+          fi
+          # The triage worker dispatches this workflow as github-actions[bot]
+          # (workflow_dispatch). A human may instead apply the evaluate-now label,
+          # which arrives under that human's identity. The bot identity has no
+          # entry in /collaborators/* but is implicitly trusted because only this
+          # repository's own GITHUB_TOKEN can act under it.
+          if [[ "$ACTOR" == "github-actions[bot]" ]]; then
+            echo "Actor is github-actions[bot] — trusted by construction"
+            exit 0
+          fi
+          PERMISSION=$(gh api "repos/${{ github.repository }}/collaborators/${ACTOR}/permission" --jq '.permission')
+          echo "Actor ${ACTOR} has permission: $PERMISSION"
           if [[ "$PERMISSION" != "admin" && "$PERMISSION" != "write" && "$PERMISSION" != "maintain" ]]; then
-            echo "::error::User does not have write access"
+            echo "::error::Actor does not have write access"
             exit 1
           fi
 
-      - name: Get PR details
-        id: pr
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          PR_NUMBER=${{ github.event.issue.number }}
-          PR_DATA=$(gh api "repos/${{ github.repository }}/pulls/${PR_NUMBER}")
-          HEAD_SHA=$(echo "$PR_DATA" | jq -r '.head.sha')
-          HEAD_REPO=$(echo "$PR_DATA" | jq -r '.head.repo.full_name')
-          BASE_REPO=$(echo "$PR_DATA" | jq -r '.base.repo.full_name')
-          BASE_SHA=$(echo "$PR_DATA" | jq -r '.base.sha')
-
-          if [[ "$HEAD_REPO" != "$BASE_REPO" ]]; then
-            echo "is_fork=true" >> $GITHUB_OUTPUT
-          else
-            echo "is_fork=false" >> $GITHUB_OUTPUT
-          fi
-
-          echo "PR #${PR_NUMBER}: head=${HEAD_SHA} base=${BASE_SHA} fork=$([[ "$HEAD_REPO" != "$BASE_REPO" ]] && echo true || echo false)"
-          echo "head_sha=${HEAD_SHA}" >> $GITHUB_OUTPUT
-          echo "base_sha=${BASE_SHA}" >> $GITHUB_OUTPUT
-          echo "pr_number=${PR_NUMBER}" >> $GITHUB_OUTPUT
-
-      - name: Add reaction to comment
+      - name: Acknowledge the request
+        # Fires immediately after the permission check passes, so an authorized
+        # /evaluate always gets visible feedback (👀) up front -- before the
+        # longer resolve/bind work -- regardless of whether it ends up running,
+        # posting guidance, or deferring to an in-flight run. Only the comment
+        # path has a comment to react to. Paired with the cleanup step below:
+        # any path that stops inside the gate clears the reaction again, since
+        # only a real evaluation reaches `report-status`, which normally does.
+        if: github.event_name == 'issue_comment'
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh api "repos/${{ github.repository }}/issues/comments/${{ github.event.comment.id }}/reactions" \
             -X POST -f content='eyes' || true
 
+      - name: Resolve and bind the evaluated commit
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          # Every trigger-supplied value is read via env (never interpolated into
+          # the script body) so validation runs before the value reaches any gh
+          # api call -- a crafted comment/input cannot inject shell or traversal.
+          PR_NUMBER_INPUT: ${{ inputs.pr_number }}
+          DISPATCH_SHA_INPUT: ${{ inputs.head_sha }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          REVIEW_SHA: ${{ github.event.review.commit_id }}
+          LABEL_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ISSUE_PR_NUMBER: ${{ github.event.issue.number }}
+          EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          REPO='${{ github.repository }}'
+
+          # ----- 1) Resolve the PR number -------------------------------------
+          case "$EVENT_NAME" in
+            issue_comment)       PR_NUMBER="$ISSUE_PR_NUMBER" ;;
+            pull_request_review) PR_NUMBER="$EVENT_PR_NUMBER" ;;
+            workflow_dispatch)
+              PR_NUMBER="$PR_NUMBER_INPUT"
+              if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+                echo "::error::workflow_dispatch input pr_number='$PR_NUMBER' must be a positive integer"
+                exit 1
+              fi ;;
+            *)                   PR_NUMBER="$EVENT_PR_NUMBER" ;;
+          esac
+          echo "pr_number=${PR_NUMBER}" >> "$GITHUB_OUTPUT"
+
+          # ----- 2) Determine the commit this trigger BINDS to ----------------
+          # Each trigger names one specific commit at the moment it fired.
+          # Downstream jobs use that commit and never re-read the live branch
+          # head, so evaluation always runs the reviewed commit.
+          REQUESTED=""
+          case "$EVENT_NAME" in
+            pull_request_review) REQUESTED="$REVIEW_SHA" ;;         # commit the review was submitted against
+            pull_request_target) REQUESTED="$LABEL_HEAD_SHA" ;;     # head at label time (from the event payload)
+            workflow_dispatch)   REQUESTED="$DISPATCH_SHA_INPUT" ;; # triage worker's observed head (short ok)
+            issue_comment)
+              # Require an explicit SHA: "/evaluate <7-40 hex>". The issue_comment
+              # payload carries no commit id, so a bare /evaluate cannot be bound.
+              # Parse with a bash regex (portable; avoids sed word-boundary quirks).
+              FIRST_LINE="${COMMENT_BODY%%$'\n'*}"      # first line only
+              FIRST_LINE="${FIRST_LINE//$'\r'/}"        # strip trailing CR
+              if [[ "$FIRST_LINE" =~ ^[[:space:]]*/evaluate[[:space:]]+([0-9a-fA-F]{7,40})([^0-9a-fA-F]|$) ]]; then
+                REQUESTED="${BASH_REMATCH[1]}"
+              fi
+              ;;
+          esac
+
+          # ----- 3) Bare /evaluate (comment path, no SHA): guide, do not run --
+          if [[ -z "$REQUESTED" && "$EVENT_NAME" == "issue_comment" ]]; then
+            echo "should_eval=false" >> "$GITHUB_OUTPUT"
+            # Look up the current head so we can hand back a copy-paste-ready
+            # command instead of a placeholder. This is only a *suggestion*: when
+            # the user posts it, the gate re-reads and validates whatever SHA they
+            # typed, so surfacing the live head here introduces no trust gap.
+            HEAD_NOW="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.head.sha' 2>/dev/null || true)"
+            if [[ -n "$HEAD_NOW" ]]; then
+              READY="/evaluate ${HEAD_NOW}"
+            else
+              READY="/evaluate <full-head-sha>"
+            fi
+            # $'...' is ANSI-C quoting (real newlines, literal backticks) but does
+            # NOT expand variables, so splice $READY in via string concatenation.
+            BODY=$'👋 `/evaluate` needs the **exact commit** to evaluate.\n\n**Two ways to run it:**\n\n1. **Review flow (recommended — no SHA to copy):** open **Files changed → Review changes**, type `/evaluate` in the review box, and **Submit review**. GitHub binds the run to the exact commit you reviewed.\n2. **Comment flow:** copy-paste this command for the current head:\n\n```\n'"$READY"$'\n```'
+            gh pr comment "$PR_NUMBER" --repo "$REPO" --body "$BODY" || true
+            echo "Bare /evaluate with no SHA — posted guidance (head=${HEAD_NOW:-unknown}), not evaluating."
+            exit 0
+          fi
+
+          # ----- 4) Validate shape --------------------------------------------
+          if [[ -z "$REQUESTED" ]]; then
+            echo "::error::No commit SHA is bound to this ${EVENT_NAME} trigger; refusing to evaluate the live branch head."
+            exit 1
+          fi
+          if [[ ! "$REQUESTED" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+            echo "::error::Requested commit '$REQUESTED' is not a valid 7-40 char hex SHA."
+            exit 1
+          fi
+
+          # ----- 5) Resolve to the FULL 40-char SHA of THAT SPECIFIC commit ---
+          # `commits/<sha>` resolves the named object; it does NOT follow the
+          # branch, so a short SHA maps to exactly the commit the trigger meant.
+          FULL_SHA="$(gh api "repos/${REPO}/commits/${REQUESTED}" --jq '.sha' 2>/dev/null || true)"
+          # A missing commit makes `gh api` emit an error body that can land on
+          # stdout, so only accept a real 40-char hex object id; anything else
+          # (empty or an error payload) counts as "not found".
+          if [[ ! "$FULL_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::Commit ${REQUESTED} was not found in ${REPO}."
+            if [[ "$EVENT_NAME" == "issue_comment" ]]; then
+              gh pr comment "$PR_NUMBER" --repo "$REPO" --body "❌ \`/evaluate ${REQUESTED}\` — I could not find that commit in this repository. **Preferred:** open **Files changed → Review changes**, type \`/evaluate\`, and **Submit review** — GitHub binds the exact commit automatically, no SHA to copy. Or comment \`/evaluate <full-head-sha>\` using this PR's current head." || true
+            fi
+            exit 1
+          fi
+
+          # ----- 6) PR metadata + fork detection (NOT used as the eval target) -
+          PR_DATA="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")"
+          PR_HEAD="$(echo "$PR_DATA" | jq -r '.head.sha')"
+          BASE_SHA="$(echo "$PR_DATA" | jq -r '.base.sha')"
+          HEAD_REPO="$(echo "$PR_DATA" | jq -r '.head.repo.full_name')"
+          BASE_REPO="$(echo "$PR_DATA" | jq -r '.base.repo.full_name')"
+          if [[ "$HEAD_REPO" != "$BASE_REPO" ]]; then IS_FORK=true; else IS_FORK=false; fi
+
+          # ----- 7) Reachability for the user-typed comment path --------------
+          # A maintainer typing "/evaluate <sha>" names the commit by hand, so
+          # confirm it belongs to this PR (its head or one of its own commits)
+          # before evaluating. Uses the fork-aware pulls/N/commits list (its
+          # commits live in the base repo via refs/pull/N/*). The review/label/
+          # dispatch paths name a PR-bound commit by construction and skip this
+          # check; if that commit is no longer present, discover fails closed.
+          if [[ "$EVENT_NAME" == "issue_comment" && "$FULL_SHA" != "$PR_HEAD" ]]; then
+            REACHABLE=false
+            # Primary check: membership in the PR's own commits. Fork-aware
+            # (their commits live in the base repo via refs/pull/N/*) and
+            # restricts to commits actually introduced by the PR. Capture the
+            # list first, then match via a here-string: piping gh into `grep -q`
+            # would let grep close the pipe on first match and, under
+            # `set -o pipefail`, surface gh's SIGPIPE as the pipeline status --
+            # falsely rejecting a valid commit.
+            PR_COMMITS="$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/commits" --jq '.[].sha' 2>/dev/null || true)"
+            if grep -qxF "$FULL_SHA" <<< "$PR_COMMITS"; then
+              REACHABLE=true
+            else
+              # Fallback for PRs with >250 commits: the pulls/N/commits API is
+              # hard-capped at 250 regardless of pagination, so a valid older
+              # commit can be missing from the list. Confirm ancestry instead --
+              # the bound commit must be an ancestor of (or equal to) the current
+              # PR head. The compare API is not subject to the 250 cap. "ahead"
+              # means PR_HEAD is ahead of FULL_SHA (i.e. FULL_SHA is an ancestor);
+              # "identical" means they are the same commit. Any other status, or
+              # any error, leaves REACHABLE=false (fail closed).
+              CMP_STATUS="$(gh api "repos/${REPO}/compare/${FULL_SHA}...${PR_HEAD}" --jq '.status' 2>/dev/null || true)"
+              if [[ "$CMP_STATUS" == "ahead" || "$CMP_STATUS" == "identical" ]]; then
+                REACHABLE=true
+              fi
+            fi
+            if [[ "$REACHABLE" != "true" ]]; then
+              echo "::error::Commit ${FULL_SHA} is not part of PR #${PR_NUMBER}."
+              gh pr comment "$PR_NUMBER" --repo "$REPO" --body "❌ Commit \`${FULL_SHA}\` is not part of this PR. **Preferred:** submit a review with \`/evaluate\` (**Files changed → Review changes → Submit review**) — GitHub binds the current head automatically. Or comment \`/evaluate <current-head-sha>\` using this PR's current head." || true
+              exit 1
+            fi
+          fi
+
+          # ----- 7b) Warn (log + PR comment) when NOT evaluating the current tip
+          # Any trigger can bind a non-head commit: a comment naming an earlier
+          # SHA, or a push that landed after the review/label/dispatch was bound.
+          # Surface it visibly so a reviewer notices the evaluated code is not the
+          # current head -- without blocking, since binding to that commit is the
+          # whole point.
+          if [[ "$FULL_SHA" != "$PR_HEAD" ]]; then
+            echo "::warning::Evaluating ${FULL_SHA}, which is NOT the current head of PR #${PR_NUMBER} (${PR_HEAD}); bound via ${EVENT_NAME}."
+            SHORT_EVAL="${FULL_SHA:0:7}"
+            SHORT_HEAD="${PR_HEAD:0:7}"
+            gh pr comment "$PR_NUMBER" --repo "$REPO" --body "⚠️ Evaluating commit \`${SHORT_EVAL}\`, which is **not** the current head of this PR (\`${SHORT_HEAD}\`). This run is bound to \`${SHORT_EVAL}\` (via ${EVENT_NAME}); any newer commits are **not** included. To evaluate the latest, **preferred:** submit a review with \`/evaluate\` (**Files changed → Review changes → Submit review**), or comment \`/evaluate ${PR_HEAD}\`." || true
+          fi
+
+          # ----- 7c) Single-flight: reduce duplicate evaluations (best-effort) -
+          # The workflow concurrency group is unique per run, so every gate
+          # starts and can post feedback. This step then reduces duplicate
+          # evaluations for the same PR. It is best-effort by design and never a
+          # security control: each run is independently bound to its own
+          # validated commit, and the expensive discover/evaluate jobs are only
+          # ever reached AFTER the write-access check above -- so a missed match
+          # can only cost a duplicate run, never run a wrong commit or let an
+          # unauthorized actor evaluate anything.
+          # We list other in-flight/queued evaluation runs and key sibling
+          # identity on (head repository, head branch) taken from PR_DATA (the
+          # real PR): that pair uniquely identifies a PR's source -- including
+          # forks, where two forks that share a branch name (e.g. `main`) still
+          # differ by repository, so we can never cancel or defer to a run from
+          # an unrelated repository. Because the key comes from PR_DATA, a run of
+          # ANY trigger type can discover the review/label sibling runs (those
+          # report the PR head repo/branch); comment/dispatch runs report the
+          # default branch, so two of those on the same commit may not see each
+          # other -- an authorized-only, cost-only gap.
+          # (head repo, head branch) alone is not a PR identity, so two further
+          # filters narrow the candidates before anything is cancelled:
+          #   * `event` must be one of this workflow's evaluation entry points.
+          #     That drops `schedule`/`push` runs (which report the default
+          #     branch, and would collide with a PR whose head branch is also the
+          #     default branch) and the `pull_request` status-only runs, whose
+          #     jobs are still undecided in the first moments of a run and would
+          #     otherwise look like a real evaluation.
+          #   * when the run payload lists associated pull requests, this PR's
+          #     number must be among them -- so the same head branch feeding two
+          #     PRs with different bases can never cross-cancel. The list is
+          #     empty for fork runs, which fall back to the repo/branch key.
+          # Then:
+          #   * a run already evaluating the SAME commit -> defer (link, no dup);
+          #   * an OLDER run for this PR on a DIFFERENT commit -> supersede.
+          # Numeric run-id ordering breaks the symmetric race: of two runs that
+          # see each other, only the newer cancels, so exactly one wins. That
+          # ordering is overridden in exactly one direction: a run deliberately
+          # bound to an OLDER commit (`/evaluate <old-sha>`) never cancels, and
+          # is never cancelled by, a run covering the PR's current head --
+          # otherwise an archaeological re-run would kill head coverage and leave
+          # the head's required check pending with nothing left to resolve it.
+          SELF_ID="${GITHUB_RUN_ID}"
+          PR_BRANCH="$(echo "$PR_DATA" | jq -r '.head.ref')"
+          ACTIVE="$(
+            { gh api --paginate "repos/${REPO}/actions/workflows/evaluation.yml/runs?status=in_progress&per_page=100" --jq '.workflow_runs[]' 2>/dev/null || true
+              gh api --paginate "repos/${REPO}/actions/workflows/evaluation.yml/runs?status=queued&per_page=100"      --jq '.workflow_runs[]' 2>/dev/null || true
+            } | jq -c --arg repo "$HEAD_REPO" --arg br "$PR_BRANCH" --argjson self "$SELF_ID" --argjson pr "$PR_NUMBER" \
+                'select(
+                   (.event == "issue_comment" or .event == "pull_request_review"
+                    or .event == "pull_request_target" or .event == "workflow_dispatch")
+                   and (.head_repository.full_name // "") == $repo
+                   and .head_branch == $br
+                   and .id != $self
+                   and (((.pull_requests // []) | length) == 0
+                        or (((.pull_requests // []) | map(.number)) | index($pr)) != null)
+                 )' || true
+          )"
+          while IFS= read -r RUN; do
+            [[ -z "$RUN" ]] && continue
+            RID="$(jq -r '.id' <<< "$RUN")"
+            RSHA="$(jq -r '.head_sha' <<< "$RUN")"
+            RURL="$(jq -r '.html_url' <<< "$RUN")"
+            [[ "$RID" =~ ^[0-9]+$ ]] || continue
+            # Ignore placeholder status-only runs (fork-pr-status): a real
+            # evaluation has a non-skipped gate or discover job. A transient
+            # jobs-API error must never abort the gate, so fail open (|| true)
+            # and treat an unreadable run as "not a real eval".
+            REAL="$( { gh api --paginate "repos/${REPO}/actions/runs/${RID}/jobs" --jq '[.jobs[] | select((.name == "gate" or .name == "discover") and .conclusion != "skipped")] | length' 2>/dev/null || true; } | awk '{s+=$1} END{print s+0}')"
+            [[ "${REAL:-0}" -gt 0 ]] || continue
+            if [[ "$RSHA" == "$FULL_SHA" ]]; then
+              # Same commit already under evaluation for this PR source.
+              if [[ "$RID" -lt "$SELF_ID" ]]; then
+                echo "should_eval=false" >> "$GITHUB_OUTPUT"
+                echo "Deferring to in-flight run ${RID} for ${FULL_SHA}."
+                gh pr comment "$PR_NUMBER" --repo "$REPO" --body "⏳ Commit \`${FULL_SHA:0:7}\` is already being evaluated — follow it here: ${RURL}. Not starting a duplicate run." || true
+                exit 0
+              fi
+              # Otherwise the sibling is newer; it will defer to us -- keep going.
+            elif [[ "$RID" -lt "$SELF_ID" ]]; then
+              # We are the newer run for a DIFFERENT commit. Supersede the older
+              # one unless we are the archaeological case: bound to a commit that
+              # is not the PR head while the older run covers the head.
+              if [[ "$FULL_SHA" == "$PR_HEAD" || "$RSHA" != "$PR_HEAD" ]]; then
+                echo "Superseding older run ${RID} (${RSHA:0:7}) with ${FULL_SHA:0:7}."
+                gh run cancel "$RID" --repo "$REPO" || true
+              else
+                echo "Older run ${RID} covers the current head (${RSHA:0:7}); leaving it to finish."
+              fi
+            else
+              # The sibling is newer. Yield to it -- unless it is bound to a
+              # non-head commit while we cover the head, in which case both are
+              # legitimate and only the newer one ever cancels, so nothing can
+              # cancel us. Exactly one run survives in every symmetric case.
+              if [[ "$RSHA" == "$PR_HEAD" || "$FULL_SHA" != "$PR_HEAD" ]]; then
+                echo "should_eval=false" >> "$GITHUB_OUTPUT"
+                echo "Superseded by newer run ${RID} (${RSHA:0:7}); yielding."
+                exit 0
+              fi
+              echo "Newer run ${RID} is bound to ${RSHA:0:7}, not the current head; continuing."
+            fi
+          done <<< "$ACTIVE"
+
+          # ----- 8) Emit the bound, validated target --------------------------
+          echo "PR #${PR_NUMBER}: bound=${FULL_SHA} head=${PR_HEAD} base=${BASE_SHA} fork=${IS_FORK} (trigger: ${EVENT_NAME})"
+          echo "is_fork=${IS_FORK}" >> "$GITHUB_OUTPUT"
+          echo "head_sha=${FULL_SHA}" >> "$GITHUB_OUTPUT"
+          echo "base_sha=${BASE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "should_eval=true" >> "$GITHUB_OUTPUT"
+
+      - name: Clear the acknowledgement when this run will not evaluate
+        # The 👀 added above means "this request is being worked on"; the
+        # `report-status` job removes it when the evaluation finishes. But that
+        # job only runs when should_eval == 'true', so every path that ends
+        # inside the gate -- bare /evaluate guidance, an unresolvable or
+        # out-of-PR commit (gate failure), and deferring/yielding to a sibling
+        # run -- would leave the comment marked in-progress forever. Clear it
+        # here instead. `always()` so it also covers the failure paths.
+        if: always() && github.event_name == 'issue_comment' && steps.pr.outputs.should_eval != 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REACTION_ID=$(gh api "repos/${{ github.repository }}/issues/comments/${{ github.event.comment.id }}/reactions" \
+            --jq '.[] | select(.content == "eyes" and .user.login == "github-actions[bot]") | .id' | head -1 || echo "")
+          if [[ -n "$REACTION_ID" && "$REACTION_ID" != "null" ]]; then
+            gh api "repos/${{ github.repository }}/issues/comments/${{ github.event.comment.id }}/reactions/${REACTION_ID}" \
+              -X DELETE || true
+          fi
+
+      - name: Remove evaluate-now label
+        if: github.event_name == 'pull_request_target' || github.event_name == 'workflow_dispatch'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # For the label entry point, removing the label consumes the trigger so
+          # re-applying re-fires. For the workflow_dispatch entry point there is no
+          # label to consume, but we still strip any stale human-applied
+          # evaluate-now label so it doesn't linger. Removal uses the workflow's
+          # own GITHUB_TOKEN; per GitHub's recursion rules, label events emitted by
+          # GITHUB_TOKEN do not start new workflow runs.
+          gh pr edit "${{ steps.pr.outputs.pr_number }}" \
+            --repo "${{ github.repository }}" \
+            --remove-label "evaluate-now" || true
+
       - name: Set pending commit status
+        if: steps.pr.outputs.should_eval == 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -273,13 +827,14 @@ jobs:
 
   # ==========================================================================
   # DISCOVER JOB
-  # Find skills to evaluate based on changed files.
+  # Find skills and custom agents to evaluate based on changed files.
   # ==========================================================================
   discover:
     needs: gate
     if: >-
       always() &&
-      (needs.gate.result == 'success' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      inputs.rejudge_run_ids == '' &&
+      (((needs.gate.result == 'success' && needs.gate.outputs.should_eval == 'true')) || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '')) &&
       (github.event_name != 'schedule' || github.repository == 'dotnet/skills')
     runs-on: ubuntu-latest
     permissions:
@@ -306,9 +861,22 @@ jobs:
           fi
 
           # Determine whether a new evaluation is needed by inspecting the most
-          # recent completed scheduled run.
-          LATEST=$(gh api "repos/${{ github.repository }}/actions/workflows/evaluation.yml/runs?event=schedule&status=completed&per_page=1" \
-            --jq '(.workflow_runs[0] // empty) | "\(.head_sha) \(.conclusion)"' 2>/dev/null) || LATEST=""
+          # recent completed scheduled run OF THE SAME PROFILE. Each cron entry
+          # runs a different model profile (default/mid/focus/newer) and tags its
+          # run-name "schedule: <profile>". A scheduled run is only suppressed by
+          # a prior SUCCESSFUL run of its OWN profile at the same commit —
+          # otherwise the first profile to fire each week would skip-guard all the
+          # other profiles whenever no new
+          # commit had landed between them.
+          case "${{ github.event.schedule }}" in
+            "0 7 * * 1,3,5") PROFILE="default" ;;
+            "0 7 * * 2,6")   PROFILE="mid" ;;
+            "0 7 * * 4")     PROFILE="focus" ;;
+            "0 7 * * 0")     PROFILE="newer" ;;
+            *)               PROFILE="default" ;;
+          esac
+          LATEST=$(gh api "repos/${{ github.repository }}/actions/workflows/evaluation.yml/runs?event=schedule&status=completed&per_page=30" \
+            --jq "[.workflow_runs[] | select(.display_title == \"schedule: ${PROFILE}\")][0] // empty | \"\(.head_sha) \(.conclusion)\"" 2>/dev/null) || LATEST=""
 
           if [ -z "$LATEST" ]; then
             echo "No previous completed scheduled run found — proceeding"
@@ -335,530 +903,228 @@ jobs:
 
       - name: Checkout repository
         if: github.event_name != 'schedule' || steps.check-changes.outputs.has_changes == 'true' || github.event_name == 'workflow_dispatch'
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Fetch PR head
-        if: github.event_name == 'issue_comment'
+        if: needs.gate.outputs.pr_number != ''
+        # Fetch the PR ref to bring its objects (incl. the gate-bound commit,
+        # which is the head or an ancestor of it) into the local repo. We do NOT
+        # use the ref tip as the eval target -- that would re-resolve the live
+        # head; the gate-bound SHA is used below instead.
         run: git fetch origin +refs/pull/${{ needs.gate.outputs.pr_number }}/head:refs/remotes/origin/pr-head
 
-      - name: Find skills to evaluate
+      - name: Find targets to evaluate
         if: github.event_name != 'schedule' || steps.check-changes.outputs.has_changes == 'true' || github.event_name == 'workflow_dispatch'
         id: find
+        env:
+          INPUT_PLUGIN: ${{ inputs.plugin }}
+          MATRIX_PROFILE_INPUT: ${{ inputs.matrix_profile }}
+          EVAL_EVENT_NAME: ${{ github.event_name }}
+          EVAL_COMMENT_BODY: ${{ github.event.comment.body }}
+          EVAL_REVIEW_BODY: ${{ github.event.review.body }}
+          EVAL_SCHEDULE: ${{ github.event.schedule }}
+          GATE_PR_NUMBER: ${{ needs.gate.outputs.pr_number }}
+          GATE_BASE_SHA: ${{ needs.gate.outputs.base_sha }}
+          GATE_HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
         run: |
-          $entries = @()
-          $plugins = @()
-
-          # Build matrix entries for a full-plugin evaluation, sharding the
-          # plugin's skills by the optional `executionShard:` top-level tag
-          # in tests/<plugin>/<skill>/eval.yaml. Untagged skills fall into a
-          # synthetic "default" bucket. Plugins with all skills in one bucket
-          # produce a single entry (unchanged behavior); plugins with multiple
-          # buckets fan out into one matrix entry per shard so each shard
-          # runs on a fresh GitHub-hosted runner. This is the mitigation for
-          # MCP-heavy plugins like dotnet-msbuild, where cumulative runner
-          # resource usage across ~90 min of continuous MCP traffic
-          # consistently triggered host-level termination.
-          function Get-PluginShardEntries {
-            param([string]$plugin, [string]$contentRoot = ".")
-            $skillsDir = "plugins/$plugin/skills"
-            $skillsRoot = Join-Path $contentRoot $skillsDir
-            $singleEntry = @{ name = $plugin; plugin = $plugin; skills_path = $skillsDir }
-            if (-not (Test-Path $skillsRoot)) { return @($singleEntry) }
-            $skillDirs = @(Get-ChildItem -Path $skillsRoot -Directory -ErrorAction SilentlyContinue |
-              Sort-Object Name | Select-Object -ExpandProperty Name)
-            if ($skillDirs.Count -eq 0) { return @($singleEntry) }
-            $shardGroups = @{}
-            foreach ($skill in $skillDirs) {
-              $evalPath = Join-Path $contentRoot "tests" $plugin $skill "eval.yaml"
-              $shard = "default"
-              if (Test-Path $evalPath) {
-                # Allow optional leading whitespace so an accidentally indented
-                # executionShard: key still groups correctly (rather than silently
-                # collapsing back to the default bucket).
-                $m = Select-String -Path $evalPath -Pattern '^\s*executionShard:\s*[\x27"]?([\w.\-]+)' -List
-                if ($m) { $shard = $m.Matches[0].Groups[1].Value }
-              }
-              if (-not $shardGroups.ContainsKey($shard)) { $shardGroups[$shard] = @() }
-              $shardGroups[$shard] += $skill
-            }
-            if ($shardGroups.Count -le 1) { return @($singleEntry) }
-            return @($shardGroups.Keys | Sort-Object | ForEach-Object {
-              $shardName = $_
-              $paths = ($shardGroups[$shardName] | ForEach-Object { "$skillsDir/$_" }) -join ' '
-              @{ name = "$plugin--shard-$shardName"; plugin = $plugin; skills_path = $paths }
-            })
-          }
-
-          if ("${{ github.event_name }}" -eq "issue_comment") {
-            # /evaluate command: detect individual changed skills using gate outputs
-            $base = "${{ needs.gate.outputs.base_sha }}"
-            $head = (git rev-parse origin/pr-head)
-
-            # Use a worktree so Test-Path checks are against PR content
-            git worktree add /tmp/pr-content origin/pr-head 2>$null
-            $contentRoot = "/tmp/pr-content"
-
-            $mergeBase = git merge-base $base $head
-            $changedFiles = git diff --name-only --diff-filter=ACMR $mergeBase $head
-
-            # Check if any changed files are in infrastructure paths
-            # Documentation files under src/ don't affect evaluation.
-            $hasInfraChanges = $changedFiles |
-              Where-Object {
-                ($_ -match '^eng/skill-validator/' -and $_ -notmatch '^eng/skill-validator/src/(README\.md|docs/)') -or
-                ($_ -match '^eng/vally-adapter/') -or
-                $_ -match '^\.github/workflows/(evaluation|vally-evaluation)\.yml$'
-              } |
-              Select-Object -First 1
-
-            # Also check for skill/test changes so we don't lose them
-            $hasSkillChanges = $changedFiles |
-              Where-Object { $_ -match '^(?:plugins/([^/]+)/skills|tests/([^/]+))/([^/]+)/' } |
-              Select-Object -First 1
-
-            if ($hasInfraChanges -and -not $hasSkillChanges) {
-              echo "is_infra=true" >> $env:GITHUB_OUTPUT
-              # Infra-only: evaluate a small random subset of plugins to keep
-              # the smoke-test fast while still catching regressions.
-              $allPlugins = @(Get-ChildItem -Path (Join-Path $contentRoot "plugins") -Directory -ErrorAction SilentlyContinue |
-                Where-Object {
-                  (Test-Path (Join-Path $_.FullName "skills")) -and
-                  (Test-Path (Join-Path $contentRoot "tests" $_.Name))
-                } |
-                Select-Object -ExpandProperty Name)
-              $plugins = @($allPlugins | Get-Random -Count ([Math]::Min(2, $allPlugins.Count)))
-              Write-Host "Infrastructure changes detected, evaluating random subset: $($plugins -join ', ')"
-              $entries = @($plugins | ForEach-Object { Get-PluginShardEntries -plugin $_ -contentRoot $contentRoot })
-            } else {
-              # Extract unique plugin/skill pairs from changed files
-              $changedPairs = @($changedFiles |
-                Where-Object { $_ -match '^(?:plugins/([^/]+)/skills|tests/([^/]+))/([^/]+)/' } |
-                ForEach-Object {
-                  $p = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
-                  "$p/$($Matches[3])"
-                } |
-                Sort-Object -Unique)
-
-              # Filter to skills that have a SKILL.md and a tests directory.
-              # Sharding does not apply to per-skill PR runs — each changed
-              # skill gets its own matrix entry already.
-              $entries = @($changedPairs | ForEach-Object {
-                $parts = $_ -split '/'
-                $plugin = $parts[0]
-                $skill = $parts[1]
-                $skillMd = Join-Path $contentRoot "plugins" $plugin "skills" $skill "SKILL.md"
-                $testsDir = Join-Path $contentRoot "tests" $plugin
-                if ((Test-Path $skillMd) -and (Test-Path $testsDir)) {
-                  @{
-                    name = "$plugin--$skill"
-                    plugin = $plugin
-                    skills_path = "plugins/$plugin/skills/$skill"
-                  }
-                }
-              } | Where-Object { $_ })
-
-              $plugins = @($entries | ForEach-Object { $_.plugin } | Sort-Object -Unique)
-            }
-
-            git worktree remove /tmp/pr-content --force 2>$null
-          } else {
-            # Schedule and workflow_dispatch: evaluate full plugins.
-            # Schedule covers everything; workflow_dispatch can optionally
-            # narrow to a single plugin via the `plugin` input for ad-hoc
-            # smoke tests without committing to main.
-            # Exclude experimental plugins from scheduled runs — they are
-            # evaluated only on-demand via /evaluate on PRs.
-            $excludeFromSchedule = @('dotnet-experimental')
-            $dispatchPlugin = "${{ inputs.plugin }}"
-            if ("${{ github.event_name }}" -eq "workflow_dispatch" -and $dispatchPlugin) {
-              # Restrict to a simple directory-name shape before any path
-              # construction, so values like '../foo' or 'foo/bar' cannot
-              # traverse outside plugins/ or tests/.
-              if ($dispatchPlugin -notmatch '^[a-zA-Z0-9._-]+$') {
-                throw "workflow_dispatch input plugin='$dispatchPlugin' must match ^[a-zA-Z0-9._-]+$ (single directory name, no path separators)"
-              }
-              if (-not (Test-Path (Join-Path "plugins" $dispatchPlugin "skills")) -or
-                  -not (Test-Path (Join-Path "tests" $dispatchPlugin))) {
-                throw "workflow_dispatch input plugin='$dispatchPlugin' is not a valid plugin (must have plugins/<name>/skills and tests/<name>)"
-              }
-              $plugins = @($dispatchPlugin)
-              Write-Host "workflow_dispatch: evaluating only $dispatchPlugin"
-            } else {
-              $plugins = @(Get-ChildItem -Path "plugins" -Directory |
-                Where-Object { (Test-Path (Join-Path $_.FullName "skills")) -and (Test-Path (Join-Path "tests" $_.Name)) -and ($_.Name -notin $excludeFromSchedule) } |
-                Select-Object -ExpandProperty Name)
-            }
-            $entries = @($plugins | ForEach-Object { Get-PluginShardEntries -plugin $_ })
-          }
-
-          # Output entries for evaluate matrix
-          if (-not $entries -or $entries.Count -eq 0) {
-            Write-Host "No entries to evaluate"
-            echo "entries=[]" >> $env:GITHUB_OUTPUT
-            echo "has_entries=false" >> $env:GITHUB_OUTPUT
-          } else {
-            $json = $entries | ConvertTo-Json -Compress -AsArray
-            Write-Host "Entries to evaluate: $json"
-            echo "entries=$json" >> $env:GITHUB_OUTPUT
-            echo "has_entries=true" >> $env:GITHUB_OUTPUT
-          }
-
-          # Output plugins for publish jobs
-          if (-not $plugins -or $plugins.Count -eq 0) {
-            echo "plugins=[]" >> $env:GITHUB_OUTPUT
-            echo "has_plugins=false" >> $env:GITHUB_OUTPUT
-          } else {
-            $cjson = $plugins | ConvertTo-Json -Compress -AsArray
-            echo "plugins=$cjson" >> $env:GITHUB_OUTPUT
-            echo "has_plugins=true" >> $env:GITHUB_OUTPUT
-          }
+          . (Join-Path $PWD "eng/evaluation/find-targets.ps1")
         shell: pwsh
 
   # ==========================================================================
-  # BUILD VALIDATOR
-  # Build the skill-validator from the appropriate ref.
+  # EVALUATE
+  # Run the eval harness across changed skills via the reusable
+  # evaluation-run.yml workflow. This is the sole LLM eval engine — it
+  # produces the vally-results-* artifacts every downstream job consumes.
+  # (The static-analysis linter is a separate workflow, skill-check.yml.)
   # ==========================================================================
-  build-validator:
+  evaluate:
     needs: [gate, discover]
     if: >-
       always() &&
       needs.discover.outputs.has_entries == 'true' &&
       needs.discover.result == 'success' &&
+      needs.gate.outputs.is_fork != 'true' &&
       (needs.gate.result == 'success' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    outputs:
-      cache-key: ${{ steps.compute-key.outputs.cache-key }}
-    steps:
-      # For same-repo PRs (trusted), build from the PR branch so skill-validator
-      # changes are tested. For fork PRs (untrusted), always build from the
-      # base branch to prevent untrusted code from modifying tooling.
-      - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-        with:
-          ref: ${{ needs.gate.outputs.is_fork != 'true' && needs.gate.outputs.head_sha || '' }}
-          persist-credentials: false
-
-      - name: Compute cache key
-        id: compute-key
-        run: echo "cache-key=skill-validator-${{ runner.os }}-${{ hashFiles('eng/skill-validator/src/**', 'eng/skill-validator/Directory.Build.props', 'global.json') }}" >> "$GITHUB_OUTPUT"
-
-      - name: Cache validator archive
-        id: cache-validator
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v4
-        with:
-          path: skill-validator-dist.tar.gz
-          key: ${{ steps.compute-key.outputs.cache-key }}
-
-      - name: Setup .NET SDK
-        if: steps.cache-validator.outputs.cache-hit != 'true'
-        uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7 # v5
-        with:
-          global-json-file: global.json
-
-      - name: Build skill-validator
-        if: steps.cache-validator.outputs.cache-hit != 'true'
-        run: dotnet publish eng/skill-validator/src/SkillValidator.csproj
-
-      - name: Create validator archive
-        if: steps.cache-validator.outputs.cache-hit != 'true'
-        run: tar -czf skill-validator-dist.tar.gz -C artifacts/publish/SkillValidator/release .
-
-      - name: Upload built validator
-        if: steps.cache-validator.outputs.cache-hit != 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: skill-validator-dist.tar.gz
-          path: skill-validator-dist.tar.gz
-          archive: false
-          retention-days: 1
-
-  # ==========================================================================
-  # EVALUATE
-  # Run skill-validator across changed skills (matrix).
-  # ==========================================================================
-  evaluate:
-    needs: [gate, discover, build-validator]
-    if: always() && !cancelled() && needs.build-validator.result == 'success'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    timeout-minutes: 180
-    name: evaluate (${{ matrix.entry.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        entry: ${{ fromJson(needs.discover.outputs.entries || '[]') }}
-
-    steps:
-      - name: Checkout skills content
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-        with:
-          ref: ${{ needs.gate.outputs.head_sha || '' }}
-          persist-credentials: false
-
-      - name: Setup .NET SDK
-        uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7 # v5
-        with:
-          global-json-file: global.json
-
-      - name: Restore cached validator
-        id: cache-validator
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v4
-        with:
-          path: skill-validator-dist.tar.gz
-          key: ${{ needs.build-validator.outputs.cache-key }}
-
-      - name: Download built validator
-        if: steps.cache-validator.outputs.cache-hit != 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
-        with:
-          name: skill-validator-dist.tar.gz
-
-      - name: Extract validator
-        run: |
-          mkdir -p artifacts/publish/SkillValidator/release
-          tar -xzf skill-validator-dist.tar.gz -C artifacts/publish/SkillValidator/release
-
-      - name: Select random Copilot token
-        id: select-token
-        env:
-          TOKEN_1: ${{ secrets.COPILOT_GITHUB_TOKEN }}
-          TOKEN_2: ${{ secrets.COPILOT_GITHUB_TOKEN_2 }}
-          TOKEN_3: ${{ secrets.COPILOT_GITHUB_TOKEN_3 }}
-          TOKEN_4: ${{ secrets.COPILOT_GITHUB_TOKEN_4 }}
-          TOKEN_5: ${{ secrets.COPILOT_GITHUB_TOKEN_5 }}
-          TOKEN_6: ${{ secrets.COPILOT_GITHUB_TOKEN_6 }}
-          TOKEN_7: ${{ secrets.COPILOT_GITHUB_TOKEN_7 }}
-          TOKEN_8: ${{ secrets.COPILOT_GITHUB_TOKEN_8 }}
-        run: |
-          # Collect all non-empty token secrets
-          TOKENS=()
-          NAMES=()
-          for i in 1 2 3 4 5 6 7 8; do
-            var="TOKEN_$i"
-            val="${!var}"
-            if [ -n "$val" ]; then
-              TOKENS+=("$val")
-              if [ "$i" -eq 1 ]; then
-                NAMES+=("COPILOT_GITHUB_TOKEN")
-              else
-                NAMES+=("COPILOT_GITHUB_TOKEN_$i")
-              fi
-            fi
-          done
-
-          if [ ${#TOKENS[@]} -eq 0 ]; then
-            echo "::error::No COPILOT_GITHUB_TOKEN secrets are configured"
-            exit 1
-          fi
-
-          # Assign token deterministically by matrix job index to avoid collisions.
-          # Falls back to RANDOM if strategy.job-index is unavailable.
-          JOB_INDEX="${{ strategy.job-index }}"
-          if [ -n "$JOB_INDEX" ]; then
-            IDX=$(( JOB_INDEX % ${#TOKENS[@]} ))
-          else
-            IDX=$((RANDOM % ${#TOKENS[@]}))
-          fi
-          echo "Selected ${NAMES[$IDX]} (1 of ${#TOKENS[@]} available tokens, job-index=${JOB_INDEX:-random})"
-
-          # Mask the value so it won't appear in logs, then export
-          echo "::add-mask::${TOKENS[$IDX]}"
-          echo "token=${TOKENS[$IDX]}" >> $GITHUB_OUTPUT
-
-      - name: Detect plugin MCP usage
-        id: detect-mcp
-        env:
-          # Pass matrix value through env so that hostile plugin directory
-          # names (e.g. containing $()/backticks) cannot be evaluated by
-          # bash at script-parse time.
-          PLUGIN: ${{ matrix.entry.plugin }}
-        run: |
-          PLUGIN_JSON="plugins/${PLUGIN}/plugin.json"
-          HAS_MCP=false
-          if [ -f "$PLUGIN_JSON" ] && grep -q '"mcpServers"' "$PLUGIN_JSON"; then
-            HAS_MCP=true
-            echo "::notice::Plugin ${PLUGIN} declares MCP servers — forcing serial execution to avoid runner OOM."
-          fi
-          echo "has_mcp=$HAS_MCP" >> "$GITHUB_OUTPUT"
-
-      - name: Run skill-validator
-        env:
-          GITHUB_TOKEN: ${{ steps.select-token.outputs.token }}
-          RESULTS_PATH: artifacts/TestResults/skill-validator/${{ matrix.entry.name }}
-          HAS_MCP: ${{ steps.detect-mcp.outputs.has_mcp }}
-          # Matrix values are passed via env so they reach bash as data,
-          # not as script text — preventing shell metacharacters in
-          # user-controlled repo content (plugin / skill directory names)
-          # from being interpreted at parse time.
-          PLUGIN: ${{ matrix.entry.plugin }}
-          SKILLS_PATH: ${{ matrix.entry.skills_path }}
-          MODEL: ${{ env.MODEL }}
-          JUDGE_MODEL: ${{ env.JUDGE_MODEL }}
-          # When a plugin declares MCP servers, every session spawns extra
-          # `dotnet dnx <mcp-package>` child processes. Two failure modes
-          # we mitigate independently:
-          #   1. Acute OOM at default 18-way concurrency (~17-30 min) —
-          #      capped here at 1 x 3 x 1 = 3 concurrent sessions.
-          #   2. Cumulative runner-host exhaustion at low concurrency
-          #      (~87 min) — addressed by sharding the plugin via the
-          #      `executionShard:` tag in eval.yaml, which fans out into
-          #      multiple matrix legs each on a fresh runner. See the
-          #      Get-PluginShardEntries helper in the discover job.
-          # Both mitigations are required; either alone reproduces a
-          # different failure. RUNS stays unchanged so CV remains meaningful.
-          RUNS: ${{ needs.discover.outputs.is_infra == 'true' && '1' || (github.event_name == 'schedule' && '5' || '3') }}
-          PARALLEL_SKILLS: ${{ steps.detect-mcp.outputs.has_mcp == 'true' && '1' || ((needs.discover.outputs.is_infra == 'true' || github.event_name == 'schedule') && '2' || '5') }}
-          PARALLEL_SCENARIOS: ${{ steps.detect-mcp.outputs.has_mcp == 'true' && '3' || ((needs.discover.outputs.is_infra == 'true' || github.event_name == 'schedule') && '3' || '5') }}
-          PARALLEL_RUNS: ${{ steps.detect-mcp.outputs.has_mcp == 'true' && '1' || ((needs.discover.outputs.is_infra == 'true' || github.event_name == 'schedule') && '3' || '5') }}
-        run: |
-          ARGS="--verdict-warn-only --verbose"
-          ARGS="$ARGS --results-dir $RESULTS_PATH --reporter console --reporter json --reporter markdown"
-          ARGS="$ARGS --model $MODEL"
-          ARGS="$ARGS --judge-model $JUDGE_MODEL"
-          ARGS="$ARGS --runs $RUNS"
-          ARGS="$ARGS --parallel-skills $PARALLEL_SKILLS"
-          ARGS="$ARGS --parallel-scenarios $PARALLEL_SCENARIOS"
-          ARGS="$ARGS --parallel-runs $PARALLEL_RUNS"
-          ARGS="$ARGS --keep-sessions"
-          # When MCP servers are in play, the runner is memory-pressured and
-          # judge API calls can occasionally exceed the 300 s default before
-          # responses are parsed. Bump to 600 s to avoid retry storms.
-          if [ "$HAS_MCP" = "true" ]; then
-            ARGS="$ARGS --judge-timeout 600"
-          fi
-
-          echo "Effective parallelism: runs=$RUNS skills=$PARALLEL_SKILLS scenarios=$PARALLEL_SCENARIOS runs-parallel=$PARALLEL_RUNS (has_mcp=$HAS_MCP)"
-
-          # SKILLS_PATH may be a single path ("plugins/foo/skills") or a
-          # space-separated list of paths ("plugins/foo/skills/a plugins/foo/skills/b")
-          # when the discover job has sharded a plugin across matrix legs.
-          # Intentionally unquoted so multiple paths expand as separate args.
-          # PLUGIN and SKILLS_PATH come in via env (see above) so shell
-          # metacharacters in user-controlled directory names cannot be
-          # evaluated at script-parse time.
-          artifacts/publish/SkillValidator/release/skill-validator evaluate $ARGS --tests-dir "./tests/${PLUGIN}" $SKILLS_PATH
-
-      - name: Upload results
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: skill-validator-results-${{ matrix.entry.name }}
-          path: artifacts/TestResults/skill-validator/${{ matrix.entry.name }}/
-          include-hidden-files: true
-          retention-days: 30
-
-  # ==========================================================================
-  # VALLY EVALUATION
-  # Runs vally evaluations in parallel with skill-validator.
-  # NOTE: These results do not gate PRs for now.
-  # ==========================================================================
-  vally-evaluate:
-    needs: [gate, discover]
-    if: >-
-      always() && !cancelled() &&
-      needs.discover.outputs.has_entries == 'true' &&
-      needs.discover.result == 'success'
-    uses: ./.github/workflows/vally-evaluation.yml
+    uses: ./.github/workflows/evaluation-run.yml
     with:
       entries: ${{ needs.discover.outputs.entries }}
       head_sha: ${{ needs.gate.outputs.head_sha }}
-    secrets: inherit
+    # Forward ONLY the Copilot PAT pool across the workflow_call boundary. A
+    # reusable workflow does not inherit the caller's org/repo secrets, so the
+    # pool would read empty on this path unless it is passed explicitly. We map
+    # the 10 named tokens rather than using `secrets: inherit` — inherit would
+    # forward every repo/org secret into the reusable workflow and reverse the
+    # blast-radius reduction from #868; named mapping crosses only these tokens.
+    # This job is a top-level caller, so `secrets.COPILOT_PAT_*` resolves from the
+    # existing ORG secrets — the same pool the scheduled validate-pat-pool workflow
+    # reads — so no `copilot-pat-pool` environment-secret configuration is needed.
+    secrets:
+      COPILOT_PAT_0: ${{ secrets.COPILOT_PAT_0 }}
+      COPILOT_PAT_1: ${{ secrets.COPILOT_PAT_1 }}
+      COPILOT_PAT_2: ${{ secrets.COPILOT_PAT_2 }}
+      COPILOT_PAT_3: ${{ secrets.COPILOT_PAT_3 }}
+      COPILOT_PAT_4: ${{ secrets.COPILOT_PAT_4 }}
+      COPILOT_PAT_5: ${{ secrets.COPILOT_PAT_5 }}
+      COPILOT_PAT_6: ${{ secrets.COPILOT_PAT_6 }}
+      COPILOT_PAT_7: ${{ secrets.COPILOT_PAT_7 }}
+      COPILOT_PAT_8: ${{ secrets.COPILOT_PAT_8 }}
+      COPILOT_PAT_9: ${{ secrets.COPILOT_PAT_9 }}
+
+  judge-only-replay:
+    permissions:
+      actions: read
+      contents: read
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.rejudge_run_ids != '' &&
+      github.repository == 'dotnet/skills'
+    uses: ./.github/workflows/evaluation-judge-replay.yml
+    with:
+      run_ids: ${{ inputs.rejudge_run_ids }}
+      artifact_name: ${{ inputs.rejudge_artifact }}
+      executor_prefix: ${{ inputs.rejudge_executor_prefix }}
+      original_judge: ${{ inputs.rejudge_original }}
+      candidate_judge: ${{ inputs.rejudge_candidate }}
+      pr_number: ${{ inputs.pr_number }}
+      publish_eval_data: ${{ inputs.publish_eval_data }}
+    secrets:
+      COPILOT_PAT_0: ${{ secrets.COPILOT_PAT_0 }}
+      COPILOT_PAT_1: ${{ secrets.COPILOT_PAT_1 }}
+      COPILOT_PAT_2: ${{ secrets.COPILOT_PAT_2 }}
+      COPILOT_PAT_3: ${{ secrets.COPILOT_PAT_3 }}
+      COPILOT_PAT_4: ${{ secrets.COPILOT_PAT_4 }}
+      COPILOT_PAT_5: ${{ secrets.COPILOT_PAT_5 }}
+      COPILOT_PAT_6: ${{ secrets.COPILOT_PAT_6 }}
+      COPILOT_PAT_7: ${{ secrets.COPILOT_PAT_7 }}
+      COPILOT_PAT_8: ${{ secrets.COPILOT_PAT_8 }}
+      COPILOT_PAT_9: ${{ secrets.COPILOT_PAT_9 }}
 
   # ==========================================================================
   # COMMENT ON PR
   # Post consolidated evaluation results as a PR comment.
   # ==========================================================================
   comment-on-pr:
-    needs: [gate, discover, build-validator, evaluate, publish-session-data]
+    needs: [gate, discover, evaluate, publish-session-data]
     if: >-
       always() &&
-      needs.evaluate.result != 'cancelled' &&
+      needs.gate.outputs.is_fork != 'true' &&
       needs.gate.outputs.pr_number != '' &&
       needs.discover.outputs.has_entries == 'true'
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       pull-requests: write
+    outputs:
+      lkg: ${{ steps.consolidate.outputs.lkg }}
     steps:
+      - name: Checkout adapter tooling
+        if: needs.evaluate.result != 'skipped'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          sparse-checkout: |
+            eng/vally-adapter
+
+      - name: Fetch bound PR commits for dashboard comparison
+        if: needs.evaluate.result == 'success'
+        env:
+          BASE_SHA: ${{ needs.gate.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
+          TOOLING_SHA: ${{ needs.evaluate.outputs.tooling_sha }}
+        run: git fetch --filter=blob:none origin "$BASE_SHA" "$HEAD_SHA" "$TOOLING_SHA"
+
       - name: Download all result artifacts
         if: needs.evaluate.result != 'skipped'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: skill-validator-results-*
+          pattern: vally-results-*
           path: all-results/
           merge-multiple: false
         continue-on-error: ${{ needs.evaluate.result != 'success' }}
 
-      - name: Restore cached validator
-        if: needs.evaluate.result != 'skipped'
-        id: cache-validator
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v4
-        with:
-          path: skill-validator-dist.tar.gz
-          key: ${{ needs.build-validator.outputs.cache-key }}
-        continue-on-error: true
-
-      - name: Download built validator
-        if: needs.evaluate.result != 'skipped' && steps.cache-validator.outputs.cache-hit != 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
-        with:
-          name: skill-validator-dist.tar.gz
-        continue-on-error: ${{ needs.evaluate.result != 'success' }}
-
-      - name: Extract validator
-        if: needs.evaluate.result != 'skipped' && hashFiles('skill-validator-dist.tar.gz') != ''
-        run: |
-          mkdir -p artifacts/publish/SkillValidator/release
-          tar -xzf skill-validator-dist.tar.gz -C artifacts/publish/SkillValidator/release
-
       - name: Consolidate and post results
+        id: consolidate
+        if: always()
         continue-on-error: true
         env:
+          EVALUATE_RESULT: ${{ needs.evaluate.result }}
+          EXPECTED_ENTRIES: ${{ needs.discover.outputs.entries }}
+          BASE_SHA: ${{ needs.gate.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
+          TOOLING_SHA: ${{ needs.evaluate.outputs.tooling_sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
           PR_NUMBER=${{ needs.gate.outputs.pr_number }}
           RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          SESSION_DATA_NOTE=""
+          if [[ "${{ needs.publish-session-data.outputs.status }}" == "degraded" ]]; then
+            SESSION_DATA_NOTE="⚠️ Session replay telemetry was not published because the auxiliary dotnet/skills-data publisher failed. The evaluation verdicts above remain authoritative; maintainers must repair SKILLS_DATA_TOKEN or the publisher before replay links are available."
+          fi
 
-          # If results exist, consolidate them into a summary comment
-          JSON_FILES=$(find all-results/ -name results.json 2>/dev/null || true)
-          VALIDATOR="artifacts/publish/SkillValidator/release/skill-validator"
-          if [ -n "$JSON_FILES" ] && [ -x "$VALIDATOR" ]; then
-            "$VALIDATOR" evaluate consolidate \
-              --output summary-body.md \
-              $JSON_FILES
+          mkdir -p all-results
+          # Never count the agent timeout-retry tree: it carries a second,
+          # narrower native copy of one scenario for audit, not a skill result.
+          # Its raw aggregate is renamed retry-results.json.
+          JSON_FILES=$(find all-results/ -name results.json -not -path '*/_agent-timeout-retry/*' 2>/dev/null || true)
+          MATRIX_MANIFEST_VALID=true
+          if ! EXPECTED_LEG_COUNT=$(printf '%s' "$EXPECTED_ENTRIES" | jq -e 'if type == "array" then length else error("expected matrix entries must be an array") end'); then
+            MATRIX_MANIFEST_VALID=false
+            EXPECTED_LEG_COUNT=0
+          fi
+          OBSERVED_LEG_COUNT=$(find all-results/ -name adapter-summary.json -type f 2>/dev/null | wc -l | tr -d ' ')
+          # Per-leg adapter summaries prove completeness only inside artifacts
+          # that exist. Never turn a surviving subset into a matrix-wide verdict.
+          if [[ "$MATRIX_MANIFEST_VALID" != "true" || "$EVALUATE_RESULT" != "success" || "$OBSERVED_LEG_COUNT" -ne "$EXPECTED_LEG_COUNT" ]]; then
+            if [[ "$MATRIX_MANIFEST_VALID" != "true" ]]; then
+              BODY=$(printf '❌ Evaluation matrix metadata is invalid: the discovered entry list was missing, malformed, or not a JSON array. Check the discover job output in the [workflow run](%s); no quality verdict was published.' "$RUN_URL")
+            elif [[ "$EVALUATE_RESULT" == "skipped" ]]; then
+              BODY="❌ Evaluation did not complete (an upstream job failed or was skipped, so evaluation never ran). [View workflow run](${RUN_URL})"
+            elif [[ "$EVALUATE_RESULT" == "success" ]]; then
+              BODY=$(printf '❌ Evaluation result artifacts are incomplete: expected %s matrix leg artifact(s), but found %s. Check the [workflow run](%s) artifact upload and download logs, then comment `/evaluate %s` to retry this exact commit.' "$EXPECTED_LEG_COUNT" "$OBSERVED_LEG_COUNT" "$RUN_URL" "${{ needs.gate.outputs.head_sha }}")
+            else
+              BODY=$(printf '❌ Evaluation did not complete successfully (the evaluate job reported `%s`). Check the [workflow run](%s) logs, then comment `/evaluate %s` to retry this exact commit.' "$EVALUATE_RESULT" "$RUN_URL" "${{ needs.gate.outputs.head_sha }}")
+            fi
 
-            # Create a simplified table for the PR comment by stripping
-            # "Quality (Plugin)" and "Agents Invoked" columns (GH UI concern).
-            # The full table is preserved in the workflow step summary.
-            python3 - <<'PY'
-          lines = open('summary-body.md').read().split('\n')
-          result, remove, prev = [], set(), False
-          for line in lines:
-              is_tbl = line.startswith('|')
-              if is_tbl and not prev:
-                  parts = line.split('|')
-                  remove = {i for i, p in enumerate(parts) if p.strip() in ('Quality (Plugin)', 'Agents Invoked')}
-                  parts = [p.replace('Quality (Isolated)', 'Quality') for p in parts]
-                  result.append('|'.join(p for i, p in enumerate(parts) if i not in remove))
-              elif is_tbl:
-                  parts = line.split('|')
-                  result.append('|'.join(p for i, p in enumerate(parts) if i not in remove))
-              else:
-                  result.append(line)
-              prev = is_tbl
-          open('simplified-body.md', 'w').write('\n'.join(result))
-          PY
+            if [ -n "$JSON_FILES" ]; then
+              PARTIAL_COUNT=$(printf '%s\n' "$JSON_FILES" | sed '/^$/d' | wc -l | tr -d ' ')
+              BODY=$(printf '%s\n\n%s partial result file(s) were preserved for diagnosis but were not consolidated because the full matrix did not complete.' "$BODY" "$PARTIAL_COUNT")
+            fi
+            if [ -n "$SESSION_DATA_NOTE" ]; then
+              BODY=$(printf '%s\n\n%s' "$BODY" "$SESSION_DATA_NOTE")
+            fi
+
+            {
+              echo "## ❌ Evaluation incomplete"
+              echo ""
+              printf '%s\n' "$BODY"
+            } >> "$GITHUB_STEP_SUMMARY"
+            gh api "repos/${{ github.repository }}/issues/${PR_NUMBER}/comments" -X POST -f body="$BODY"
+            exit 0
+          fi
+
+          # Only a successful full matrix may be consolidated into verdicts.
+          if [ -n "$JSON_FILES" ]; then
+            # Full metrics for the step summary and a decision-first repair view
+            # for the PR comment. Both bind the report to the evaluated commit.
+            node eng/vally-adapter/consolidate.mjs --format full --root all-results/ --output summary-body.md --commit "${{ needs.gate.outputs.head_sha }}"
+            node eng/vally-adapter/consolidate.mjs --format simple --root all-results/ --output simplified-body.md --commit "${{ needs.gate.outputs.head_sha }}"
+            if ! node eng/vally-adapter/consolidate.mjs --format lkg --root all-results/ \
+              --base "$BASE_SHA" --commit "$HEAD_SHA" --tooling-sha "$TOOLING_SHA" --matrix "$EXPECTED_ENTRIES" \
+              --dashboard-ref refs/remotes/origin/dashboard-eval-data --output lkg-body.md; then
+              printf '\n**Delta vs main unavailable:** Check the workflow logs; `evaluation-status` cannot pass without the comparison.\n' > lkg-body.md
+            fi
 
             INVESTIGATE_PROMPT=""
-            # If any skill failed, build a copy-paste prompt for AI-assisted investigation
-            if jq -se '[.[].verdicts[] | select(.passed == false)] | length > 0' $JSON_FILES > /dev/null 2>&1; then
+            # Any non-pass or comparison warning needs repair guidance, but the
+            # prompt must preserve the distinction between invalid evidence,
+            # unproven improvement, and report-only preference loss.
+            if grep -Fq '**Regression**' lkg-body.md || jq -se '[.[].verdicts[] | select(.state != "VALID_PASS" or ((.errors // []) | length > 0) or ((.recoveredErrors // []) | length > 0))] | length > 0' $JSON_FILES > /dev/null 2>&1; then
               RUN_ID="${{ github.run_id }}"
-              INVESTIGATE_PROMPT=$(printf '\n> **To investigate failures**, paste this to your AI coding agent:\n>\n> _For PR %s in %s, download eval artifacts with `gh run download %s --repo %s --pattern "skill-validator-results-*" --dir ./eval-results`, then fetch https://raw.githubusercontent.com/%s/%s/eng/skill-validator/src/docs/InvestigatingResults.md and follow it to analyze the results.json files. Diagnose each failure, suggest fixes to the eval.yaml and skill content, and tell me what to fix first._' \
+              INVESTIGATE_PROMPT=$(printf '\n> **To investigate non-passing or warning results**, paste this to your AI coding agent:\n>\n> _For PR %s in %s, download eval artifacts with `gh run download %s --repo %s --pattern "vally-results-*" --dir ./eval-results`, then fetch https://raw.githubusercontent.com/%s/%s/eng/vally-adapter/InvestigatingResults.md and follow it. Distinguish any dashboard baseline regression from measurement-invalid, underpowered, not-proven, preference-loss, or passing-with-warning results. Use stateReason, result accounting, weak scenarios, and judge evidence to give the cause and exact next fix._' \
                 "${PR_NUMBER}" "${{ github.repository }}" "${RUN_ID}" "${{ github.repository }}" "${{ github.repository }}" "${{ needs.gate.outputs.head_sha }}")
             fi
 
@@ -866,15 +1132,18 @@ jobs:
             {
               cat simplified-body.md
               echo ""
-              echo "[🔍 Full Results - additional metrics and failure investigation steps]($RUN_URL)"
+              cat lkg-body.md
+              echo ""
+              echo "[🔍 Full Results - all metrics and investigation details]($RUN_URL)"
               if [ -n "$INVESTIGATE_PROMPT" ]; then
                 echo "$INVESTIGATE_PROMPT"
               fi
             } > consolidated-comment.md
 
             # Append AGENTVIZ replay link if session data was published
-            if [[ "${{ needs.publish-session-data.result }}" == "success" ]]; then
-              MANIFEST_URL="https://raw.githubusercontent.com/${{ github.repository }}/dashboard-session-data/data/manifest.json"
+            if [[ "${{ needs.publish-session-data.outputs.status }}" == "published" ]]; then
+              # Session data lives in the standalone dotnet/skills-data repo.
+              MANIFEST_URL="https://raw.githubusercontent.com/dotnet/skills-data/dashboard-session-data/data/manifest.json"
               # Derive the Pages base URL from the repository (org.github.io/repo)
               ORG=$(echo "${{ github.repository }}" | cut -d/ -f1)
               REPO=$(echo "${{ github.repository }}" | cut -d/ -f2)
@@ -883,11 +1152,24 @@ jobs:
               FULL_URL="${REPLAY_URL}?manifest=${MANIFEST_ENCODED}&tag=pr-${PR_NUMBER}"
               echo "" >> consolidated-comment.md
               echo "**[▶ Sessions Visualisation](${FULL_URL})** -- interactive replay of all evaluation sessions" >> consolidated-comment.md
+              ANALYTICS_BASE_URL="https://server.mangowater-996ff7b2.swedencentral.azurecontainerapps.io/"
+              FACET_ENCODED=$(printf '%s' "label:pr-${PR_NUMBER}" | jq -sRr @uri)
+              ANALYTICS_URL="${ANALYTICS_BASE_URL}?facet=${FACET_ENCODED}"
+              echo "**[📊 Session Analytics (preview)](${ANALYTICS_URL})** -- aggregated metrics across evaluation sessions" >> consolidated-comment.md
+            elif [ -n "$SESSION_DATA_NOTE" ]; then
+              echo "" >> consolidated-comment.md
+              echo "$SESSION_DATA_NOTE" >> consolidated-comment.md
             fi
 
             # Action summary: full table (all columns) + investigation prompt
             {
               cat summary-body.md
+              echo ""
+              cat lkg-body.md
+              if [ -n "$SESSION_DATA_NOTE" ]; then
+                echo ""
+                echo "$SESSION_DATA_NOTE"
+              fi
               if [ -n "$INVESTIGATE_PROMPT" ]; then
                 echo "$INVESTIGATE_PROMPT"
               fi
@@ -896,13 +1178,12 @@ jobs:
             gh api "repos/${{ github.repository }}/issues/${PR_NUMBER}/comments" \
               -X POST -F "body=@consolidated-comment.md"
           else
-            # No results — evaluate was skipped or failed before producing artifacts
-            if [[ "${{ needs.evaluate.result }}" == "skipped" ]]; then
-              BODY="❌ Evaluation did not complete (upstream job failed or was skipped). [View workflow run](${RUN_URL})"
-            else
-              BODY="❌ Evaluation failed. [View workflow run](${RUN_URL})"
+            # A successful matrix with zero verdicts is an infrastructure fault,
+            # not evidence about skill quality.
+            BODY=$(printf '❌ Evaluation ran but produced no results.\n\nThe evaluate job completed but no `results.json` verdicts were generated. This is usually a **transient infrastructure failure** — commonly an LLM-session auth error (`Session was not created with authentication info or custom provider`) — not a problem with your skill. Check the [workflow run](%s) logs, then comment `/evaluate %s` to retry this exact commit.' "${RUN_URL}" "${{ needs.gate.outputs.head_sha }}")
+            if [ -n "$SESSION_DATA_NOTE" ]; then
+              BODY=$(printf '%s\n\n%s' "$BODY" "$SESSION_DATA_NOTE")
             fi
-
             gh api "repos/${{ github.repository }}/issues/${PR_NUMBER}/comments" -X POST -f body="$BODY"
           fi
 
@@ -911,8 +1192,8 @@ jobs:
   # Post final evaluation status via commit status API.
   # ==========================================================================
   report-status:
-    needs: [gate, discover, build-validator, evaluate]
-    if: always() && github.event_name == 'issue_comment' && needs.gate.result == 'success'
+    needs: [gate, discover, evaluate, comment-on-pr]
+    if: always() && needs.gate.result == 'success' && needs.gate.outputs.should_eval == 'true'
     runs-on: ubuntu-latest
     permissions:
       statuses: write
@@ -920,6 +1201,7 @@ jobs:
       issues: write
     steps:
       - name: Remove eyes reaction from trigger comment
+        if: github.event_name == 'issue_comment'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -933,22 +1215,29 @@ jobs:
       - name: Set final commit status
         env:
           GH_TOKEN: ${{ github.token }}
+          LKG_RESULT: ${{ needs.comment-on-pr.outputs.lkg }}
         run: |
-          if [[ "${{ needs.evaluate.result }}" == "success" ]]; then
+          if [[ "${{ needs.evaluate.result }}" == "skipped" && "${{ needs.discover.result }}" == "success" && "${{ needs.discover.outputs.has_entries }}" != "true" ]]; then
+            STATE="success"
+            DESC="No skills or agents to evaluate"
+          elif [[ "${{ needs.gate.outputs.is_fork }}" == "true" ]]; then
+            STATE="failure"
+            DESC="Fork PR evaluation requires a trusted branch"
+          elif [[ "${{ needs.evaluate.result }}" == "success" && "$LKG_RESULT" == "regression" ]]; then
+            STATE="failure"
+            DESC="Evaluation regressed against the dashboard baseline"
+          elif [[ "${{ needs.evaluate.result }}" == "success" && "$LKG_RESULT" != "clear" ]]; then
+            STATE="error"
+            DESC="Dashboard baseline comparison did not complete"
+          elif [[ "${{ needs.evaluate.result }}" == "success" ]]; then
             STATE="success"
             DESC="Evaluation passed"
-          elif [[ "${{ needs.evaluate.result }}" == "skipped" && "${{ needs.discover.result }}" == "success" && "${{ needs.discover.outputs.has_entries }}" != "true" ]]; then
-            STATE="success"
-            DESC="No skills to evaluate"
-          elif [[ "${{ needs.build-validator.result }}" == "failure" ]]; then
-            STATE="failure"
-            DESC="Validator build failed"
           elif [[ "${{ needs.evaluate.result }}" == "failure" ]]; then
             STATE="failure"
             DESC="Evaluation failed"
           else
             STATE="error"
-            DESC="Evaluation did not complete (build: ${{ needs.build-validator.result }}, evaluate: ${{ needs.evaluate.result }}, discover: ${{ needs.discover.result }})"
+            DESC="Evaluation did not complete (evaluate: ${{ needs.evaluate.result }}, discover: ${{ needs.discover.result }})"
           fi
           gh api "repos/${{ github.repository }}/statuses/${{ needs.gate.outputs.head_sha }}" \
             -f state="$STATE" \
@@ -966,7 +1255,9 @@ jobs:
           RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
           if [[ "${{ needs.discover.result }}" == "success" && "${{ needs.discover.outputs.has_entries }}" != "true" ]]; then
-            BODY="⏭️ No skills to evaluate — no changed skills with tests were found in this PR. [View workflow run](${RUN_URL})"
+            BODY="⏭️ No skills or agents to evaluate — no changed targets with eval specs were found in this PR. [View workflow run](${RUN_URL})"
+          elif [[ "${{ needs.gate.outputs.is_fork }}" == "true" ]]; then
+            BODY="🔒 Secret-backed evaluation is disabled for fork PRs. A maintainer must review and promote the change to a trusted repository branch before running \`/evaluate\`. [View workflow run](${RUN_URL})"
           else
             BODY="❌ Evaluation did not complete (upstream job failed or was skipped). [View workflow run](${RUN_URL})"
           fi
@@ -983,9 +1274,10 @@ jobs:
       !cancelled() &&
       needs.discover.result == 'success' &&
       needs.discover.outputs.has_plugins == 'true' &&
+      needs.gate.outputs.is_fork != 'true' &&
       (
         github.ref == 'refs/heads/main' ||
-        (github.event_name == 'issue_comment' && needs.gate.result == 'success')
+        needs.gate.result == 'success'
       )
     concurrency:
       group: publish-token-data
@@ -993,28 +1285,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
           persist-credentials: false
 
       - name: Download evaluation artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: skill-validator-results-*
+          pattern: vally-results-*
           path: all-results/
           merge-multiple: false
         continue-on-error: ${{ needs.evaluate.result != 'success' }}
 
       - name: Fetch existing token data from dashboard-token-data
         run: |
-          git fetch origin dashboard-token-data:dashboard-token-data 2>/dev/null || true
+          git fetch --depth=1 origin dashboard-token-data:dashboard-token-data 2>/dev/null || true
           mkdir -p /tmp/token-data/data
           git checkout dashboard-token-data -- data/token-usage.json 2>/dev/null && \
             cp data/token-usage.json /tmp/token-data/data/ && \
             git checkout HEAD -- . || true
 
       - name: Get PR title
-        if: github.event_name == 'issue_comment'
+        if: needs.gate.outputs.pr_number != ''
         id: pr-info
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1026,33 +1318,60 @@ jobs:
         env:
           PR_TITLE: ${{ steps.pr-info.outputs.pr_title }}
         run: |
-          $source = if ("${{ github.event_name }}" -eq "issue_comment") { "pr" } else { "scheduled" }
+          $source = if ("${{ needs.gate.outputs.pr_number }}" -ne "") { "pr" } else { "scheduled" }
           $plugins = '${{ needs.discover.outputs.plugins }}' | ConvertFrom-Json
+          New-Item -ItemType Directory -Force -Path "/tmp/combined" | Out-Null
           foreach ($plugin in $plugins) {
-            # For scheduled runs and infra-change PRs, artifacts are named
-            # skill-validator-results-$plugin. For individual skill-change PRs,
-            # artifacts are named skill-validator-results-${plugin}--${skill}.
-            # Search for both patterns so token data is captured in all cases.
+            # Vally artifacts are named vally-results-$plugin (scheduled/infra),
+            # vally-results-${plugin}--${skill} (individual skill-change PRs), or
+            # vally-results-${plugin}--shard-${tag}[--${model}] (sharded and/or
+            # cross-family matrix runs). The adapter writes one results.json per
+            # skill at <plugin>/<skill>/results.json inside each artifact. The
+            # vally-results-$plugin--* glob therefore matches every shard AND every
+            # executor model. Group the gathered results.json by their own
+            # executor model BEFORE merging, so each (plugin, model) is aggregated
+            # and stamped independently. Merging all models into one file (the old
+            # behavior) stamped every verdict with $parsed[0].model and collapsed
+            # a skill that ran on N models into a single mislabeled row.
             $artifactDirs = @(Get-ChildItem -Path "all-results" -Directory -ErrorAction SilentlyContinue |
-              Where-Object { $_.Name -eq "skill-validator-results-$plugin" -or $_.Name -like "skill-validator-results-$plugin--*" })
+              Where-Object { $_.Name -eq "vally-results-$plugin" -or $_.Name -like "vally-results-$plugin--*" })
             if ($artifactDirs.Count -eq 0) {
               Write-Warning "No artifacts found for $plugin, skipping"
               continue
             }
-            foreach ($artifactDir in $artifactDirs) {
-              $runDir = Get-ChildItem -Path $artifactDir.FullName -Directory -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -match '^\d{8}-\d{6}$' } |
-                Sort-Object Name -Descending |
-                Select-Object -First 1
-              if (-not $runDir) {
-                Write-Warning "No run results found in $($artifactDir.Name), skipping"
+            $resultFiles = @($artifactDirs | ForEach-Object {
+              Get-ChildItem -Path $_.FullName -Recurse -Filter "results.json" -File -ErrorAction SilentlyContinue
+            } | Where-Object { $_.FullName -notmatch '[\\/]_agent-timeout-retry[\\/]' })
+            if ($resultFiles.Count -eq 0) {
+              Write-Warning "No results.json found for $plugin, skipping"
+              continue
+            }
+
+            $parsed = @($resultFiles | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json })
+            # One group per executor model. For a one-model profile
+            # every file shares one model, so this yields exactly one group.
+            $modelGroups = @($parsed | Group-Object -Property { "$($_.model)" })
+            foreach ($mg in $modelGroups) {
+              $groupParsed = @($mg.Group)
+              $verdicts = @($groupParsed | ForEach-Object { $_.verdicts })
+              if ($verdicts.Count -eq 0) {
+                Write-Warning "No verdicts found for $plugin (model '$($mg.Name)'), skipping"
                 continue
               }
+              $combined = [ordered]@{
+                model      = $groupParsed[0].model
+                judgeModel = $groupParsed[0].judgeModel
+                timestamp  = $groupParsed[0].timestamp
+                verdicts   = $verdicts
+              }
+              $safeModel = ("$($groupParsed[0].model)" -replace '[^A-Za-z0-9._-]', '_')
+              if (-not $safeModel) { $safeModel = 'default' }
+              $combinedFile = "/tmp/combined/$plugin--$safeModel.results.json"
+              $combined | ConvertTo-Json -Depth 30 | Out-File -FilePath $combinedFile -Encoding utf8
 
-              $resultsFile = Join-Path $runDir.FullName "results.json"
-              Write-Host "`n=== Collecting token usage for: $plugin (from $($artifactDir.Name)) ==="
+              Write-Host "`n=== Collecting token usage for: $plugin (model '$($groupParsed[0].model)', from $($groupParsed.Count) results.json) ==="
               $params = @{
-                ResultsFile   = $resultsFile
+                ResultsFile   = $combinedFile
                 PluginName    = $plugin
                 OutputDir     = "/tmp/token-data/data"
                 Source        = $source
@@ -1074,7 +1393,7 @@ jobs:
           REPO_URL="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
 
           if git ls-remote --exit-code --heads "$REPO_URL" dashboard-token-data > /dev/null 2>&1; then
-            git clone --branch dashboard-token-data --single-branch "$REPO_URL" token-deploy
+            git clone --depth=1 --branch dashboard-token-data --single-branch "$REPO_URL" token-deploy
           else
             mkdir token-deploy && cd token-deploy && git init && git checkout -b dashboard-token-data
             git remote add origin "$REPO_URL"
@@ -1098,7 +1417,7 @@ jobs:
           git add data/token-usage.json
           git diff --cached --quiet && echo "No changes to deploy" && exit 0
 
-          if [[ "${{ github.event_name }}" == "issue_comment" ]]; then
+          if [[ -n "${{ needs.gate.outputs.pr_number }}" ]]; then
             git commit -m "Update PR token usage data (PR #${{ needs.gate.outputs.pr_number }})"
           else
             git commit -m "Update scheduled token usage data"
@@ -1108,54 +1427,113 @@ jobs:
   # ==========================================================================
   # PUBLISH SESSION DATA
   # Both scheduled and PR runs: flatten JSONL sessions → dashboard-session-data
+  # branch on dotnet/skills-data (separate repo to keep this one small).
   # ==========================================================================
   publish-session-data:
     needs: [gate, discover, evaluate]
+    # Session replay is auxiliary for PRs: a publisher failure must stay visible
+    # without overriding authoritative evaluation results. Scheduled/main
+    # publishing remains strict and still fails the workflow.
+    continue-on-error: ${{ needs.gate.outputs.pr_number != '' }}
+    outputs:
+      status: ${{ steps.publish-status.outputs.status }}
     if: >-
       always() && !cancelled() &&
       needs.discover.result == 'success' &&
       needs.discover.outputs.has_plugins == 'true' &&
+      needs.gate.outputs.is_fork != 'true' &&
       (
         github.ref == 'refs/heads/main' ||
-        (github.event_name == 'issue_comment' && needs.gate.result == 'success')
+        needs.gate.result == 'success'
       )
     runs-on: ubuntu-latest
     concurrency:
       group: publish-session-data
       cancel-in-progress: false
     steps:
+      - name: Validate session data credentials
+        id: auth
+        continue-on-error: ${{ needs.gate.outputs.pr_number != '' }}
+        env:
+          # Cross-repo PAT with contents:write on dotnet/skills-data.
+          # GITHUB_TOKEN cannot push to a different repo, so a fine-grained PAT is required.
+          SKILLS_DATA_TOKEN: ${{ secrets.SKILLS_DATA_TOKEN }}
+          IS_PR: ${{ needs.gate.outputs.pr_number != '' }}
+        run: |
+          if [ -z "$SKILLS_DATA_TOKEN" ]; then
+            if [ "$IS_PR" = "true" ]; then
+              echo "::warning title=Session telemetry token is missing::SKILLS_DATA_TOKEN is not configured. Session replay publishing is degraded for this PR; evaluation verdicts remain authoritative."
+            else
+              echo "::error title=Session data token is missing::SKILLS_DATA_TOKEN is not configured. Add or rotate the repository secret before scheduled/main publishing can succeed."
+            fi
+            exit 2
+          fi
+          set +e
+          REPO_URL="https://x-access-token:${SKILLS_DATA_TOKEN}@github.com/dotnet/skills-data.git"
+          AUTH_DIR="$RUNNER_TEMP/session-data-auth-preflight"
+          rm -rf "$AUTH_DIR"
+          git init --quiet "$AUTH_DIR"
+          git -C "$AUTH_DIR" config user.name "github-actions[bot]"
+          git -C "$AUTH_DIR" config user.email "github-actions[bot]@users.noreply.github.com"
+          git -C "$AUTH_DIR" commit --allow-empty --quiet -m "Session data write preflight"
+          AUTH_REF="session-data-auth-preflight-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          git -C "$AUTH_DIR" push --dry-run "$REPO_URL" "HEAD:refs/heads/$AUTH_REF" > /dev/null 2>&1
+          AUTH_STATUS=$?
+          rm -rf "$AUTH_DIR"
+          set -e
+          if [ "$AUTH_STATUS" -ne 0 ]; then
+            if [ "$IS_PR" = "true" ]; then
+              echo "::warning title=Session telemetry write preflight failed::SKILLS_DATA_TOKEN could not authenticate for a dry-run write to dotnet/skills-data. Session replay publishing is degraded for this PR; evaluation verdicts remain authoritative."
+            else
+              echo "::error title=Session data write preflight failed::SKILLS_DATA_TOKEN could not authenticate for a dry-run write to dotnet/skills-data. Rotate or repair the repository secret before scheduled/main publishing can succeed."
+            fi
+            echo "git push --dry-run preflight exited $AUTH_STATUS; credential-bearing remote output was suppressed." >&2
+            exit "$AUTH_STATUS"
+          fi
+
       - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        id: checkout
+        if: steps.auth.outcome == 'success'
+        continue-on-error: ${{ needs.gate.outputs.pr_number != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
           persist-credentials: false
 
       - name: Download evaluation artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        id: download
+        if: steps.auth.outcome == 'success' && steps.checkout.outcome == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: skill-validator-results-*
+          pattern: vally-results-*
           path: all-results/
           merge-multiple: false
-        continue-on-error: ${{ needs.evaluate.result != 'success' }}
+        continue-on-error: ${{ needs.gate.outputs.pr_number != '' || needs.evaluate.result != 'success' }}
 
       - name: Inspect downloaded artifacts
+        id: inspect
         if: always()
+        continue-on-error: ${{ needs.gate.outputs.pr_number != '' }}
         run: |
           echo "=== all-results/ directory listing (3 levels) ==="
           if [ -d all-results ]; then
             find all-results -maxdepth 3 -ls 2>/dev/null | head -80
             echo "---"
-            echo "sessions.db files:"
-            find all-results -name 'sessions.db' -ls 2>/dev/null
+            echo "executor-session-logs dirs:"
+            find all-results -type d -name 'executor-session-logs' 2>/dev/null
+            echo "session metadata.json files:"
+            find all-results -path '*executor-session-logs*' -name 'metadata.json' 2>/dev/null | head -20
             echo "events.jsonl files:"
-            find all-results -name 'events.jsonl' 2>/dev/null | head -20
+            find all-results -path '*executor-session-logs*' -name 'events.jsonl' 2>/dev/null | head -20
           else
             echo "all-results/ directory does not exist!"
           fi
 
       - name: Determine source metadata
         id: meta
+        if: steps.download.outcome == 'success'
+        continue-on-error: ${{ needs.gate.outputs.pr_number != '' }}
         run: |
-          if [ "${{ github.event_name }}" = "issue_comment" ]; then
+          if [ -n "${{ needs.gate.outputs.pr_number }}" ]; then
             echo "source=pr" >> "$GITHUB_OUTPUT"
             echo "pr_number=${{ needs.gate.outputs.pr_number }}" >> "$GITHUB_OUTPUT"
             echo "subdir=pr/${{ needs.gate.outputs.pr_number }}" >> "$GITHUB_OUTPUT"
@@ -1166,6 +1544,9 @@ jobs:
           fi
 
       - name: Build session manifest
+        id: build
+        if: steps.meta.outcome == 'success'
+        continue-on-error: ${{ needs.gate.outputs.pr_number != '' }}
         shell: pwsh
         run: |
           ./eng/dashboard/build-replay-sessions.ps1 `
@@ -1175,12 +1556,16 @@ jobs:
             -PrNumber "${{ steps.meta.outputs.pr_number }}"
 
       - name: Clone existing session data branch
+        id: clone
+        if: steps.build.outcome == 'success'
+        continue-on-error: ${{ needs.gate.outputs.pr_number != '' }}
+        env:
+          SKILLS_DATA_TOKEN: ${{ secrets.SKILLS_DATA_TOKEN }}
         run: |
           cd /tmp
-          REPO_URL="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
-
+          REPO_URL="https://x-access-token:${SKILLS_DATA_TOKEN}@github.com/dotnet/skills-data.git"
           if git ls-remote --exit-code --heads "$REPO_URL" dashboard-session-data > /dev/null 2>&1; then
-            git clone --branch dashboard-session-data --single-branch "$REPO_URL" session-deploy
+            git clone --depth=1 --branch dashboard-session-data --single-branch "$REPO_URL" session-deploy
           else
             mkdir session-deploy && cd session-deploy && git init && git checkout -b dashboard-session-data
             git remote add origin "$REPO_URL"
@@ -1192,6 +1577,9 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
       - name: Merge and purge old sessions
+        id: merge
+        if: steps.clone.outcome == 'success'
+        continue-on-error: ${{ needs.gate.outputs.pr_number != '' }}
         shell: pwsh
         run: |
           ./eng/dashboard/purge-replay-sessions.ps1 `
@@ -1200,22 +1588,58 @@ jobs:
             -OutputDir /tmp/session-deploy/data `
             -RetentionDays 7
 
-      - name: Push to dashboard-session-data branch
+      - name: Push to dashboard-session-data branch (dotnet/skills-data)
+        id: push
+        if: steps.merge.outcome == 'success'
+        continue-on-error: ${{ needs.gate.outputs.pr_number != '' }}
         run: |
           cd /tmp/session-deploy
           git add data/
-          git diff --cached --quiet && echo "No changes to deploy" && exit 0
+          if git diff --cached --quiet; then
+            echo "No changes to deploy"
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
-          if [[ "${{ github.event_name }}" == "issue_comment" ]]; then
+          if [[ -n "${{ needs.gate.outputs.pr_number }}" ]]; then
             git commit -m "Update session data (PR #${{ needs.gate.outputs.pr_number }})"
           else
             git commit -m "Update scheduled session data"
           fi
           git push origin dashboard-session-data
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
+      - name: Report session publishing outcome
+        id: publish-status
+        if: always()
+        env:
+          IS_PR: ${{ needs.gate.outputs.pr_number != '' }}
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          AUTH_OUTCOME: ${{ steps.auth.outcome }}
+          CLONE_OUTCOME: ${{ steps.clone.outcome }}
+          MERGE_OUTCOME: ${{ steps.merge.outcome }}
+          PUSH_OUTCOME: ${{ steps.push.outcome }}
+          PUBLISHED: ${{ steps.push.outputs.published }}
+        run: |
+          OUTCOMES="$CHECKOUT_OUTCOME $DOWNLOAD_OUTCOME $BUILD_OUTCOME $AUTH_OUTCOME $CLONE_OUTCOME $MERGE_OUTCOME $PUSH_OUTCOME"
+          if [[ "$OUTCOMES" == *failure* || "$OUTCOMES" == *cancelled* || "$OUTCOMES" == *skipped* || "$PUBLISHED" != "true" ]]; then
+            if [ "$IS_PR" = "true" ]; then
+              echo "status=degraded" >> "$GITHUB_OUTPUT"
+              echo "::warning title=Session replay telemetry degraded::The auxiliary session-data publisher failed. Evaluation results remain authoritative, but this PR will not include replay links."
+              exit 0
+            fi
+            echo "status=failed" >> "$GITHUB_OUTPUT"
+            echo "::error title=Session data publishing failed::Scheduled/main publishing is strict; repair the publisher before the workflow can succeed."
+            exit 1
+          fi
+          echo "status=published" >> "$GITHUB_OUTPUT"
 
   # ==========================================================================
   # PUBLISH EVAL DATA
-  # Scheduled runs only: generate benchmark data → dashboard-eval-data
+  # Scheduled runs and explicit main-only manual publishes:
+  # generate benchmark data → dashboard-eval-data.
   # ==========================================================================
   publish-eval-data:
     needs: [gate, discover, evaluate]
@@ -1224,36 +1648,49 @@ jobs:
       !cancelled() &&
       needs.discover.result == 'success' &&
       needs.discover.outputs.has_plugins == 'true' &&
-      github.event_name == 'schedule'
+      (
+        github.event_name == 'schedule' ||
+        (
+          github.event_name == 'workflow_dispatch' &&
+          inputs.publish_eval_data &&
+          inputs.pr_number == '' &&
+          github.repository == 'dotnet/skills' &&
+          github.ref == 'refs/heads/main' &&
+          needs.evaluate.result == 'success'
+        )
+      )
     concurrency:
       group: publish-eval-data
       cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
           persist-credentials: false
 
       - name: Download evaluation artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: skill-validator-results-*
+          pattern: vally-results-*
           path: all-results/
           merge-multiple: false
         continue-on-error: ${{ needs.evaluate.result != 'success' }}
 
       - name: Fetch existing eval data from dashboard-eval-data
         run: |
-          git fetch origin dashboard-eval-data:dashboard-eval-data 2>/dev/null || true
+          git fetch --depth=1 origin dashboard-eval-data:dashboard-eval-data 2>/dev/null || true
           mkdir -p /tmp/eval-data/data
           git checkout dashboard-eval-data -- data/ 2>/dev/null && \
             cp -r data/* /tmp/eval-data/data/ && \
             git checkout HEAD -- . || true
+          # The completed Opus-vs-Haiku experiment is no longer updated.
+          rm -f /tmp/eval-data/data/judge-comparison.json
 
       - name: Generate benchmark data
         run: |
           $sha = "${{ github.sha }}"
+          $executionId = "${{ github.run_id }}:${{ github.run_attempt }}"
           $commitMsg = git log -1 --format='%s' $sha
           $commitTimestamp = git log -1 --format='%aI' $sha
           $commitAuthor = git log -1 --format='%an' $sha
@@ -1269,81 +1706,111 @@ jobs:
           $plugins = '${{ needs.discover.outputs.plugins }}' | ConvertFrom-Json
           foreach ($plugin in $plugins) {
             # A plugin may have been fanned out into multiple shards by the
-            # discover job (artifact names "skill-validator-results-<plugin>--shard-<tag>"),
-            # or it may be a single artifact ("skill-validator-results-<plugin>").
-            # Collect the latest run dir from every matching artifact and
-            # merge their verdicts into a single results.json so the dashboard
-            # records ONE datapoint per plugin per scheduled run.
+            # discover job (artifact names "vally-results-<plugin>--shard-<tag>"),
+            # a single artifact ("vally-results-<plugin>"), or run across several
+            # executor models by the cross-family matrix (names carry a --<model>
+            # suffix). The adapter writes one results.json per skill at
+            # <plugin>/<skill>/results.json inside each artifact, so gather every
+            # results.json across all matching artifacts, then group by executor
+            # model. The dashboard records ONE datapoint per plugin PER MODEL per
+            # scheduled run: merging all models into one file (the old behavior)
+            # stamped every entry with the first file's model and lost the model
+            # dimension entirely.
             $artifactDirs = @(Get-ChildItem -Path "all-results" -Directory -ErrorAction SilentlyContinue |
-              Where-Object { $_.Name -eq "skill-validator-results-$plugin" -or $_.Name -like "skill-validator-results-$plugin--shard-*" })
+              Where-Object { $_.Name -eq "vally-results-$plugin" -or $_.Name -like "vally-results-$plugin--*" })
 
             if ($artifactDirs.Count -eq 0) {
               Write-Warning "No run results found for $plugin, skipping"
               continue
             }
 
-            $resultsFiles = @()
-            foreach ($ad in $artifactDirs) {
-              $runDir = Get-ChildItem -Path $ad.FullName -Directory -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -match '^\d{8}-\d{6}$' } |
-                Sort-Object Name -Descending |
-                Select-Object -First 1
-              if ($runDir) {
-                $rf = Join-Path $runDir.FullName "results.json"
-                if (Test-Path $rf) { $resultsFiles += $rf }
-              }
-            }
+            $resultsFiles = @($artifactDirs | ForEach-Object {
+              Get-ChildItem -Path $_.FullName -Recurse -Filter "results.json" -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -notmatch '[\\/]_agent-timeout-retry[\\/]' } |
+                ForEach-Object { $_.FullName }
+            })
 
             if ($resultsFiles.Count -eq 0) {
               Write-Warning "No results.json found in any artifact for $plugin, skipping"
               continue
             }
 
-            if ($resultsFiles.Count -eq 1) {
-              $resultsFile = $resultsFiles[0]
-            } else {
-              # Merge shard verdicts into a single synthetic results.json.
-              # Schema: { model, verdicts[], ... }. We concat verdicts arrays
-              # and keep top-level scalars from the first shard.
-              Write-Host "Merging $($resultsFiles.Count) shard results.json files for $plugin"
+            # Parse once, then group by the (executor model, judge model) pair
+            # recorded inside each results.json. The model+judge key keeps the
+            # published dimensions correct if judge routing changes again.
+            $parsed = @($resultsFiles | Sort-Object | ForEach-Object {
+              [pscustomobject]@{ File = $_; Json = (Get-Content $_ -Raw | ConvertFrom-Json) }
+            })
+            $modelGroups = @($parsed | Group-Object -Property { "$($_.Json.model)|$($_.Json.judgeModel)" })
+
+            $existingFile = "/tmp/eval-data/data/$plugin.json"
+            # Quality/Efficiency views key on executor model alone, so emit them
+            # once per model. Track which executor models already emitted them; the
+            # second+ judge of one model runs SkillValue-only to avoid duplicate
+            # same-model Quality/Efficiency points that would inflate those windows.
+            $qeEmittedModels = @{}
+            foreach ($mg in $modelGroups) {
+              $group = @($mg.Group)
+              # Merge this (model, judge) pair's per-skill/per-shard verdicts into a
+              # single synthetic results.json. Schema: { model, judgeModel, verdicts[], ... }.
+              # Concat the verdicts arrays and keep top-level scalars from the first
+              # file of the group (all now share the same model AND judgeModel).
               $merged = $null
               $allVerdicts = [System.Collections.Generic.List[object]]::new()
-              foreach ($rf in ($resultsFiles | Sort-Object)) {
-                $r = Get-Content $rf -Raw | ConvertFrom-Json
+              foreach ($item in $group) {
+                $r = $item.Json
                 if ($null -eq $merged) { $merged = $r }
                 if ($r.verdicts) { foreach ($v in $r.verdicts) { $allVerdicts.Add($v) } }
               }
               $merged.verdicts = $allVerdicts.ToArray()
+              $safeModel = ("$($merged.model)" -replace '[^A-Za-z0-9._-]', '_')
+              if (-not $safeModel) { $safeModel = 'default' }
+              # Include the judge in the filename so two judges of one executor write
+              # to distinct synthetic files instead of overwriting each other.
+              $safeJudge = ("$($merged.judgeModel)" -replace '[^A-Za-z0-9._-]', '_')
+              if (-not $safeJudge) { $safeJudge = 'nojudge' }
               $mergedDir = "all-results/_merged"
               New-Item -ItemType Directory -Force -Path $mergedDir | Out-Null
-              $resultsFile = Join-Path $mergedDir "$plugin.results.json"
+              $resultsFile = Join-Path $mergedDir "$plugin--$safeModel--$safeJudge.results.json"
               $merged | ConvertTo-Json -Depth 100 | Out-File -FilePath $resultsFile -Encoding utf8
-              Write-Host "  Merged verdict count: $($allVerdicts.Count) -> $resultsFile"
-            }
 
-            Write-Host "`n=== Generating benchmark data for: $plugin ==="
-            $existingFile = "/tmp/eval-data/data/$plugin.json"
-            $params = @{
-              ResultsFile    = $resultsFile
-              PluginName     = $plugin
-              OutputDir      = "/tmp/eval-data/data"
-              CommitJson     = $commitJson
-              RetentionDays  = $env:DASHBOARD_RETENTION_DAYS
-              Source         = 'scheduled'
-              SkipTokenUsage = $true
+              Write-Host "`n=== Generating benchmark data for: $plugin (model '$($merged.model)', judge '$($merged.judgeModel)', $($allVerdicts.Count) verdicts from $($group.Count) results.json) ==="
+              $params = @{
+                ResultsFile    = $resultsFile
+                PluginName     = $plugin
+                OutputDir      = "/tmp/eval-data/data"
+                CommitJson     = $commitJson
+                ExecutionId    = $executionId
+                RetentionDays  = $env:DASHBOARD_RETENTION_DAYS
+                Source         = 'scheduled'
+                SkipTokenUsage = $true
+              }
+              # Emit Quality/Efficiency once per executor model; SkillValue every
+              # (model, judge). The first judge of a model writes all three; later
+              # judges of the same model write SkillValue only.
+              $execModel = "$($merged.model)"
+              if ($qeEmittedModels.ContainsKey($execModel)) {
+                $params.SkillValueOnly = $true
+              } else {
+                $qeEmittedModels[$execModel] = $true
+              }
+              # Accumulate: each model's entry appends to $plugin.json. The first
+              # iteration reads the fetched history; later iterations read the file
+              # the previous iteration just wrote (same path as OutputDir/$plugin.json).
+              if ((Test-Path $existingFile) -and (Get-Content $existingFile -Raw -ErrorAction SilentlyContinue)) {
+                $params.ExistingDataFile = $existingFile
+              }
+              & ./eng/dashboard/generate-benchmark-data.ps1 @params
             }
-            if ((Test-Path $existingFile) -and (Get-Content $existingFile -Raw -ErrorAction SilentlyContinue)) {
-              $params.ExistingDataFile = $existingFile
-            }
-            & ./eng/dashboard/generate-benchmark-data.ps1 @params
           }
 
           # Purge entries older than retention window
           & ./eng/dashboard/generate-benchmark-data.ps1 -PurgeStaleFiles -DataDir "/tmp/eval-data/data" -RetentionDays $env:DASHBOARD_RETENTION_DAYS
 
-          # Generate components.json manifest (exclude token-usage.json if present)
+          # Generate components.json manifest (exclude token-usage.json and the
+          # isolated judge-comparison.json if present — neither is a dashboard plugin)
           $plugins = Get-ChildItem -Path "/tmp/eval-data/data" -Filter "*.json" -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -notin @("components.json", "token-usage.json") } |
+            Where-Object { $_.Name -notin @("components.json", "token-usage.json", "judge-comparison.json") } |
             ForEach-Object { $_.BaseName }
           @($plugins) | ConvertTo-Json -AsArray | Out-File -FilePath "/tmp/eval-data/data/components.json" -Encoding utf8
         shell: pwsh
@@ -1354,7 +1821,7 @@ jobs:
           REPO_URL="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
 
           if git ls-remote --exit-code --heads "$REPO_URL" dashboard-eval-data > /dev/null 2>&1; then
-            git clone --branch dashboard-eval-data --single-branch "$REPO_URL" eval-deploy
+            git clone --depth=1 --branch dashboard-eval-data --single-branch "$REPO_URL" eval-deploy
           else
             mkdir eval-deploy && cd eval-deploy && git init && git checkout -b dashboard-eval-data
             git remote add origin "$REPO_URL"
@@ -1384,16 +1851,29 @@ jobs:
   # ==========================================================================
   # DEPLOY DASHBOARD
   # Scheduled runs + manual dispatch on main: assemble data from both
-  # branches + UI → gh-pages. No data generation — pure copy and deploy.
+  # branches + UI → gh-pages. An explicit manual eval-data publish must
+  # succeed before deployment; unflagged manual UI deploys remain unchanged.
   # ==========================================================================
   deploy-dashboard:
     needs: [discover, publish-token-data, publish-eval-data, publish-session-data]
     if: >-
       always() &&
       !cancelled() &&
+      inputs.rejudge_run_ids == '' &&
       (
         (needs.discover.result == 'success' && needs.discover.outputs.has_plugins == 'true' && github.event_name == 'schedule') ||
-        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+        (
+          github.event_name == 'workflow_dispatch' &&
+          inputs.pr_number == '' &&
+          github.ref == 'refs/heads/main' &&
+          (
+            !inputs.publish_eval_data ||
+            (
+              github.repository == 'dotnet/skills' &&
+              needs.publish-eval-data.result == 'success'
+            )
+          )
+        )
       )
     concurrency:
       group: deploy-dashboard
@@ -1401,25 +1881,30 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository (for dashboard UI files)
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 20
 
       - name: Fetch eval data from dashboard-eval-data branch
+        id: fetch-eval-data
         run: |
+          set -o pipefail
           mkdir -p /tmp/gh-pages/data
-          git fetch origin dashboard-eval-data:dashboard-eval-data 2>/dev/null || true
-          git checkout dashboard-eval-data -- data/ 2>/dev/null && \
-            cp -r data/* /tmp/gh-pages/data/ && \
-            git checkout HEAD -- . || true
+          if git fetch --depth=1 origin dashboard-eval-data:dashboard-eval-data &&
+             git archive dashboard-eval-data data/ | tar -xf - -C /tmp/gh-pages; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning title=Dashboard evaluation data unavailable::Could not fetch and stage dashboard-eval-data."
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Fetch token data from dashboard-token-data branch
         run: |
-          git fetch origin dashboard-token-data:dashboard-token-data 2>/dev/null || true
+          git fetch --depth=1 origin dashboard-token-data:dashboard-token-data 2>/dev/null || true
           git show dashboard-token-data:data/token-usage.json > /tmp/gh-pages/data/token-usage.json 2>/dev/null || \
             echo '{"entries":[]}' > /tmp/gh-pages/data/token-usage.json
 
@@ -1429,13 +1914,18 @@ jobs:
           AGENTVIZ_REPO="https://github.com/jayparikh/agentviz.git"
           AGENTVIZ_BRANCH="main"
 
-          # Resolve the latest commit on the AGENTVIZ branch (no clone needed)
-          TARGET_SHA=$(git ls-remote "$AGENTVIZ_REPO" "refs/heads/$AGENTVIZ_BRANCH" | cut -f1)
-          if [ -z "$TARGET_SHA" ]; then
-            echo "::error::Could not resolve AGENTVIZ branch $AGENTVIZ_BRANCH"
-            exit 1
+          # A replay source outage must not prevent current dashboard data from
+          # being published with the already deployed viewer.
+          set -o pipefail
+          if ! TARGET_SHA=$(git ls-remote --exit-code "$AGENTVIZ_REPO" "refs/heads/$AGENTVIZ_BRANCH" | cut -f1) ||
+             [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::warning title=Replay viewer update unavailable::Could not resolve AGENTVIZ branch $AGENTVIZ_BRANCH. The dashboard will retain the existing viewer if it is valid."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "source_unavailable=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+          echo "source_unavailable=false" >> "$GITHUB_OUTPUT"
           echo "AGENTVIZ target commit: $TARGET_SHA"
 
           # Read the currently deployed commit SHA from gh-pages (no clone needed)
@@ -1455,7 +1945,7 @@ jobs:
 
       - name: Build AGENTVIZ SPA
         if: steps.check-replay.outputs.skip != 'true'
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
         id: agentviz-cache
         with:
           path: /tmp/agentviz-dist
@@ -1486,7 +1976,7 @@ jobs:
           REPO_URL="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
 
           if git ls-remote --exit-code --heads "$REPO_URL" gh-pages > /dev/null 2>&1; then
-            git clone --branch gh-pages --single-branch "$REPO_URL" deploy
+            git clone --depth=1 --branch gh-pages --single-branch "$REPO_URL" deploy
           else
             mkdir deploy && cd deploy && git init && git checkout -b gh-pages
             git remote add origin "$REPO_URL"
@@ -1499,14 +1989,46 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
+          if [ "${{ steps.check-replay.outputs.source_unavailable }}" = "true" ]; then
+            node "${{ github.workspace }}/eng/dashboard/verify-replay.js" replay "${GITHUB_REPOSITORY#*/}"
+            if [ "${{ steps.fetch-eval-data.outputs.available }}" != "true" ]; then
+              echo "::error title=Dashboard evaluation data unavailable::Could not fetch dashboard-eval-data; refusing to publish a stale dashboard."
+              exit 1
+            fi
+            for file in components.json skill-value.json; do
+              if [ ! -s "/tmp/gh-pages/data/$file" ]; then
+                echo "::error title=Dashboard evaluation data unavailable::Could not stage $file from dashboard-eval-data; refusing to publish a stale dashboard."
+                exit 1
+              fi
+            done
+          fi
+
           # Copy data from both branches
           mkdir -p data
           cp /tmp/gh-pages/data/*.json data/
 
           # Copy dashboard UI from source tree
           cp ${{ github.workspace }}/eng/dashboard/dashboard.html index.html
+          cp ${{ github.workspace }}/eng/dashboard/dashboard-freshness.js dashboard-freshness.js
+          cp ${{ github.workspace }}/eng/dashboard/dashboard-verdict.js dashboard-verdict.js
           cp ${{ github.workspace }}/eng/dashboard/dashboard.js dashboard.js
           cp ${{ github.workspace }}/eng/dashboard/token-usage.js token-usage.js
+          cp ${{ github.workspace }}/eng/dashboard/skill-value.js skill-value.js
+
+          # Record the exact main revision that supplied the deployed UI. Evidence
+          # entries already carry their evaluated commit, so the browser can warn
+          # when retained evidence predates this deployment without querying GitHub.
+          DASHBOARD_SHA=$(git -C "${{ github.workspace }}" rev-parse HEAD)
+          DASHBOARD_TIMESTAMP=$(git -C "${{ github.workspace }}" log -1 --format='%aI' "$DASHBOARD_SHA")
+          DASHBOARD_MESSAGE=$(git -C "${{ github.workspace }}" log -1 --format='%s' "$DASHBOARD_SHA")
+          jq -n \
+            --arg id "$DASHBOARD_SHA" \
+            --arg timestamp "$DASHBOARD_TIMESTAMP" \
+            --arg message "$DASHBOARD_MESSAGE" \
+            --arg url "${{ github.server_url }}/${{ github.repository }}/commit/$DASHBOARD_SHA" \
+            --arg deployedAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{schemaVersion: 1, deployedAt: $deployedAt, deployedCommit: {id: $id, timestamp: $timestamp, message: $message, url: $url}}' \
+            > data/dashboard-meta.json
 
           # Deploy AGENTVIZ SPA (skip if already present and unchanged)
           if [ "${{ steps.check-replay.outputs.skip }}" != "true" ]; then
@@ -1525,3 +2047,13 @@ jobs:
           git diff --cached --quiet && echo "No changes to deploy" && exit 0
           git commit -m "Update dashboard"
           git push origin gh-pages
+
+      - name: Report unavailable replay source
+        if: steps.check-replay.outputs.source_unavailable == 'true'
+        run: |
+          {
+            echo "### Replay viewer update unavailable"
+            echo "Dashboard deployment completed with the existing viewer. Restore access to the AGENTVIZ source to resume viewer updates."
+            printf 'Retained viewer commit: `%s`.\n' "$(cat /tmp/deploy/replay/.agentviz-commit)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning title=Replay viewer update unavailable::Dashboard deployment completed, but the replay source could not be resolved and its viewer was not updated."

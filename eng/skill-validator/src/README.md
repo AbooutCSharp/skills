@@ -61,8 +61,17 @@ skill-validator evaluate --help
 # Evaluate a skill (--tests-dir is required)
 skill-validator evaluate --tests-dir ./tests/my-plugin ./plugins/my-plugin/skills/my-skill
 
+# Evaluate a custom agent without forcing it as the primary persona. The
+# default parent must route to the registered target agent.
+skill-validator evaluate --runs 1 --verdict-warn-only \
+  --tests-dir ./tests/my-plugin ./plugins/my-plugin/agents/my-agent.agent.md
+
 # Verbose output with per-scenario breakdowns
 skill-validator evaluate --verbose --tests-dir ./tests/my-plugin ./plugins/my-plugin/skills
+
+# Evaluate a redistributable gh-aw package against offline scenario fixtures
+skill-validator evaluate --runs 1 --verdict-warn-only \
+  --tests-dir ./tests/agentic-workflows ./agentic-workflows/msbuild-quality-review/aw.yml
 
 # Custom model and threshold
 skill-validator evaluate --model claude-sonnet-4.5 --min-improvement 0.2 --tests-dir ./tests/my-plugin ./plugins/my-plugin/skills
@@ -73,6 +82,10 @@ skill-validator evaluate --model gpt-5.3-codex --judge-model claude-opus-4.6-fas
 # Multiple runs for stability
 skill-validator evaluate --runs 5 --tests-dir ./tests/my-plugin ./plugins/my-plugin/skills
 
+# Compute a shared baseline once, then reuse it across multiple skills/agents
+skill-validator evaluate --baseline-out baseline.json --tests-dir ./tests/my-plugin ./plugins/my-plugin/skills/skill-a
+skill-validator evaluate --baseline-from baseline.json --tests-dir ./tests/my-plugin ./plugins/my-plugin/skills/skill-b
+
 # Override the default results directory (.skill-validator-results)
 skill-validator evaluate --results-dir ./my-results --tests-dir ./tests/my-plugin ./plugins/my-plugin/skills
 
@@ -82,6 +95,22 @@ skill-validator evaluate --reporter junit --tests-dir ./tests/my-plugin ./plugin
 # Verdict-warn-only mode (verdict failures return exit 0, execution errors still fail)
 skill-validator evaluate --verdict-warn-only --tests-dir ./tests/my-plugin ./plugins/my-plugin/skills
 ```
+
+Workflow targets must be individual `aw.yml` package manifests with exactly one
+entry workflow. The evaluator expands manifest-declared local Markdown imports,
+stages resources at their installed paths, and compares a no-workflow baseline,
+the workflow prompt, and the workflow plus registered packaged agents. Prompt
+expressions require explicit string values in a fixture `workflow-context.json`.
+Missing imports, resources, context, or evals fail instead of reducing coverage.
+The workflow and resource content hash is retained with saved sessions.
+
+These are **offline prompt/decision evaluations**, not executions of GitHub
+Actions jobs or live safe-output publication. Collector results and service
+responses come from fixtures, and proposed actions are written to `result.json`.
+CI adapts results as `skillKind: workflow`, `evaluationLane: workflow-prompt-sdk`.
+Compilation, trusted-helper regression tests, and consumer-repository runtime
+checks remain separate evidence; a passing prompt eval cannot prove publication,
+authentication, event triggers, or external-service compatibility.
 
 ### Static analysis (`check`)
 
@@ -106,7 +135,17 @@ skill-validator check --plugin ./plugins/my-plugin --allowed-external-deps ./eng
 
 # Verbose output
 skill-validator check --verbose --plugin ./plugins/my-plugin
+
+# Emit machine-readable JSON to stdout
+skill-validator check --json --plugin ./plugins/my-plugin
 ```
+
+Plugin checks also validate the Codex compatibility manifest when
+`.codex-plugin/plugin.json` is present. Unsupported Codex component fields are rejected, and MCP
+server declarations are checked for the known incompatible `tools` array and malformed per-tool
+settings. The pinned `codex-plugin-smoke` workflow uses Codex itself to validate the complete
+server shape during marketplace installation and a real MCP tool call, avoiding a brittle duplicate
+of Codex's evolving server parser in `skill-validator`.
 
 ## `check` flags
 
@@ -118,14 +157,20 @@ skill-validator check --verbose --plugin ./plugins/my-plugin
 | `--allowed-external-deps <path>` | *(none)* | Path to allowed-external-deps.txt; when omitted the external-deps check is skipped |
 | `--known-domains <path>` | *(none)* | Path to known-domains.txt for reference scanning; when omitted the reference scan is skipped |
 | `--verbose` | `false` | Show detailed output |
+| `--json` | `false` | Write a machine-readable JSON report to stdout |
 
 > `--plugin` must be used alone. `--skills` and `--agents` can be combined.
+
+When reference scanning is enabled, `LEARN-LOCALE` flags Microsoft Learn URLs with a
+locale prefix, including in fenced code examples. Use locale-neutral links such as
+`https://learn.microsoft.com/dotnet/` so Learn can choose the reader's locale.
+This check does not send HTTP requests.
 
 ## `evaluate` flags
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `<paths...>` | *(required)* | Paths to skill directories or parent directories |
+| `<paths...>` | *(required)* | Paths to skill directories, agent files/directories, or their parent directories |
 | `--tests-dir <path>` | *(required)* | Directory containing test subdirectories |
 | `--model <name>` | `claude-opus-4.6` | Model for agent runs |
 | `--judge-model <name>` | same as `--model` | Model for LLM judge (can be different) |
@@ -138,14 +183,48 @@ skill-validator check --verbose --plugin ./plugins/my-plugin
 | `--confidence-level <n>` | `0.95` | Confidence level for statistical intervals (0–1) |
 | `--judge-timeout <n>` | `300` | Judge LLM timeout in seconds |
 | `--require-completion` | `true` | Fail if skill regresses task completion |
+| `--baseline-out <path>` | *(none)* | After running, persist each scenario's averaged baseline (no-skill/no-agent reference) to this file for reuse. Mutually exclusive with `--baseline-from`. |
+| `--baseline-from <path>` | *(none)* | Reuse a precomputed baseline from this file instead of re-running the baseline arm. Must match `--model`, `--judge-model`, and every scenario's prompt, setup inputs, and evaluation criteria. Mutually exclusive with `--baseline-out`. |
 | `--verdict-warn-only` | `false` | Treat verdict failures as warnings (exit 0). Execution errors still fail. |
 | `--no-overfitting-check` | `false` | Disable the LLM-based overfitting analysis (on by default) |
 | `--overfitting-fix` | `false` | Generate `eval.fixed.yaml` with improved rubric items/assertions |
 | `--verbose` | `false` | Show tool calls and agent events during runs |
 | `--reporter <spec>` | `console`, `json`, `markdown` | Output format: `console`, `json`, `junit`, `markdown`. |
 | `--results-dir <path>` | `.skill-validator-results` | Directory for file reporter output. |
+| `--keep-sessions` | `false` | Preserve agent session data (`sessions.db`) in the results directory for later `rejudge`. Requires `--results-dir`. |
+| `--no-judge` | `false` | Run the requested agent arms and persist `sessions.db`, but skip **all** judging. No baseline file is required. Use this to run baseline and treatment arms in parallel, then judge later with `rejudge`. Requires `--results-dir`; mutually exclusive with `--baseline-out`/`--baseline-from`. |
 
 Models are validated on startup — invalid model names fail fast with a list of available models.
+
+### Shared baseline reuse
+
+Every evaluation runs each scenario through a **baseline arm** (the agent with no skill / no agent loaded) to establish a reference the skill-enhanced run is compared against. When you evaluate many skills or agents against the same test scenarios, that baseline arm is re-run every time — redundant work that also introduces run-to-run variance into the comparison.
+
+`--baseline-out` and `--baseline-from` let you compute the baseline **once** and reuse it as a shared control group:
+
+1. **Produce** a baseline file with `--baseline-out baseline.json`. After the run, each scenario's averaged baseline result (honoring `--runs`) is written to the file.
+2. **Reuse** it with `--baseline-from baseline.json` on subsequent runs. The baseline arm is skipped entirely; the cached baseline is used for assertions, pairwise/independent judging, and metric deltas.
+
+The baseline file records the `--model` **and** `--judge-model`, and per scenario a SHA-256 of the prompt plus a composite SHA-256 over (a) its setup inputs — the fixtures copied via `copy_test_files`, explicit setup files, and setup commands — and (b) the evaluation criteria that shape the stored result (rubric, assertions, expect/reject tools, and the turn/token/timeout limits). This is the analog of a target/input SHA. On reuse the validator fails fast if the agent model, the judge model, or any scenario's prompt-plus-setup-plus-criteria identity is missing from the file, so a stale or mismatched baseline can never be silently applied — and two scenarios that share a prompt but feed the agent different fixtures (e.g. a different `build.binlog`) or use different rubrics never reuse each other's baseline. Scenarios reused from the file are reported with the `baseline-reused` session phase and a `reused` baseline status.
+
+> **Note:** Setup `commands` are fingerprinted by their text (the recipe), not the artifacts they produce, so baseline reuse assumes setup commands are deterministic/hermetic — a command whose output changes between runs (e.g. fetching `latest`) will not invalidate a cached baseline.
+
+The two options are mutually exclusive.
+
+### Decoupled runs and judging (parallel run pool → central judge)
+
+The expensive part of an evaluation is the agent investigation, not the judging. The baseline and treatment **runs** have no dependency on each other — only the judge step pairs them. You can therefore split a run into two phases so baseline and treatment arms execute in one parallel pool, with judging deferred to a final barrier:
+
+1. **Run** every arm with `skill-validator evaluate --no-judge --results-dir <dir>`. This runs the requested agent arms, persists `sessions.db` (including each run's baseline key — the prompt-plus-target SHA used for pairing), and performs **no** judge calls. It does not require a baseline file and exits `0` on successful runs. Run the baseline directory and each treatment directory concurrently.
+2. **Judge** with `rejudge`, pointing it at a treatment results directory and the separate baseline results directory:
+
+   ```bash
+   skill-validator evaluate rejudge <treatment-results-dir> --baseline-dir <baseline-results-dir>
+   ```
+
+   `rejudge` pairs each treatment scenario with its baseline by the shared key (prompt SHA + target SHA), runs the same pairwise/independent judges `evaluate` runs inline, writes the reports, and applies the usual pass/fail gates (`--min-improvement`, `--require-completion`, …). Accounting is fail-closed: failed or nonterminal sessions, unmatched baseline or treatment runs, and duplicate required roles stop the command before judging or publishing a partial verdict. Baseline and treatment must share the same `--model`; the judge model defaults to the value persisted in the treatment `sessions.db` (then the baseline's), and a mismatch between the two persisted judge models is rejected unless you pass `--judge-model`.
+
+Without `--baseline-dir`, `rejudge` keeps its original single-directory behavior: it re-judges baseline+treatment runs that live in the **same** `sessions.db`.
 
 ## Output
 
@@ -200,6 +279,12 @@ Both settings are optional. When omitted, the CLI defaults (`--parallel-scenario
 
 ### Scenarios
 
+Custom-agent evaluation also accepts the repository's Vally-native
+`stimuli:`/`graders:` format. `environment.skills` declares isolated-run skill
+dependencies, while an agent frontmatter `agents:` list declares custom-agent
+dependencies recursively. The plugin arm ignores those narrowed declarations
+and registers the complete production plugin skill and agent surface.
+
 ```yaml
 scenarios:
   - name: "Descriptive name of the scenario"
@@ -247,8 +332,8 @@ scenarios:
 |------|-------------|
 | `output_contains` | Agent output contains `value` (case-insensitive) |
 | `output_not_contains` | Agent output does NOT contain `value` |
-| `output_matches` | Agent output matches `pattern` (regex) |
-| `output_not_matches` | Agent output does NOT match `pattern` |
+| `output_matches` | Agent output matches `pattern` (regex; case-insensitive unless the pattern starts with a flag group such as `(?m)` or `(?s)` that omits `i`) |
+| `output_not_matches` | Agent output does NOT match `pattern` (same case rule as `output_matches`) |
 | `file_exists` | File matching `path` glob exists in work dir |
 | `file_not_exists` | No file matching `path` glob exists in work dir |
 | `file_contains` | File matching `path` glob contains `value` |
@@ -367,7 +452,7 @@ The complexity tier is derived from the BPE token count:
 | standard | 2,501 – 5,000 | Approaching diminishing returns |
 | comprehensive | > 5,000 | ✗ Performance degrades |
 
-> **Note:** The `check` command outputs to the console only — it does not write result files. Warnings about skill size are always printed; the full profile line requires `--verbose`.
+> **Note:** The `check` command writes to stdout. Use the default console output for human-readable summaries, or `--json` for a machine-readable payload you can pipe to a file or another tool. Warnings about skill size are always printed in console mode; the full profile line requires `--verbose`.
 
 ## Metrics & scoring
 
@@ -424,4 +509,6 @@ Results include bootstrap confidence intervals computed across individual runs. 
 - **not significant**: the CI crosses zero — could be noise
 - **g=**: normalized gain, controlling for ceiling effects (a skill improving a strong baseline is harder than improving a weak one)
 
-The default of 5 runs provides sufficient precision for significance testing (validated by [SkillsBench](https://arxiv.org/abs/2602.12670)).
+These intervals describe the legacy run-pooled report. The repository's current
+Vally gate does not treat repeated runs as independent task samples: runs measure
+within-stimulus reliability, while distinct stimuli supply the statistical votes.

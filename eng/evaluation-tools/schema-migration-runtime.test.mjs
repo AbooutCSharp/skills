@@ -1,0 +1,200 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { gradeTrajectory, loadEvalSpec } from "@microsoft/vally";
+
+const stimulus = { name: "schema migration runtime", prompt: "Exercise the grader." };
+
+function trajectory(events = []) {
+  return { stimulus, events };
+}
+
+function completedToolCall(toolName) {
+  return [
+    {
+      type: "tool_call",
+      data: { toolCallId: `call-${toolName}`, toolName, arguments: {} },
+    },
+    {
+      type: "tool_result",
+      data: { toolCallId: `call-${toolName}`, toolName, result: "ok" },
+    },
+  ];
+}
+
+async function grade(config, events) {
+  return gradeTrajectory(trajectory(events), [config], { stimulus });
+}
+
+test("top-level defaults survive the Vally runtime loader", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vally-schema-defaults-"));
+  const valid = join(root, "valid.yaml");
+  const invalid = join(root, "invalid.yaml");
+  await writeFile(valid, `
+name: defaults-runtime
+defaults:
+  runs: 3
+  timeout: 7m
+  model: gpt-5.6-luna
+stimuli:
+  - name: Scenario
+    prompt: Do the work.
+`);
+  await writeFile(invalid, `
+name: invalid-defaults
+defaults:
+  runs: 0
+stimuli:
+  - name: Scenario
+    prompt: Do the work.
+`);
+
+  try {
+    const spec = await loadEvalSpec(valid);
+    assert.deepEqual(spec.defaults, {
+      runs: 3,
+      timeout: "7m",
+      model: "gpt-5.6-luna",
+    });
+    await assert.rejects(
+      loadEvalSpec(invalid),
+    /defaults\.runs must be a positive integer/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("tool-calls required and disallowed lists affect trajectory results", async () => {
+  const requiredSpec = await loadEvalSpec(
+    join("tests", "dotnet-advanced", "csharp-scripts", "eval.yaml"),
+  );
+  const required = requiredSpec.stimuli[0].graders.find(
+    (grader) => grader.type === "tool-calls",
+  );
+  assert.equal((await grade(required, completedToolCall("bash"))).passed, true);
+  assert.equal((await grade(required, completedToolCall("view"))).passed, false);
+
+  const disallowedSpec = await loadEvalSpec(
+    join("tests", "dotnet-test", "test-evidence", "eval.yaml"),
+  );
+  const disallowed = disallowedSpec.stimuli[0].graders.find(
+    (grader) => grader.type === "tool-calls",
+  );
+  assert.equal((await grade(disallowed, completedToolCall("view"))).passed, true);
+  assert.equal((await grade(disallowed, completedToolCall("bash"))).passed, false);
+});
+
+test("read-only test-quality evals reject shell and file-mutation tools", async () => {
+  const path = join("tests", "dotnet-test", "test-review", "eval.yaml");
+  const spec = await loadEvalSpec(path);
+  const graders = spec.stimuli.flatMap((item) => item.graders ?? [])
+    .filter((grader) => grader.type === "tool-calls"
+      && grader.config?.disallowed?.includes("bash"));
+  assert.ok(graders.length > 0, `${path} must retain read-only tool guards`);
+
+  for (const grader of graders) {
+    for (const tool of [
+      "bash", "powershell", "execute", "shell", "run_shell_command",
+      "local_shell", "edit", "create", "delete", "remove", "apply_patch",
+    ]) {
+      assert.ok(
+        grader.config.disallowed.includes(tool),
+        `${path} must disallow ${tool}`,
+      );
+      assert.equal(
+        (await grade(grader, completedToolCall(tool))).passed,
+        false,
+        `${path} must reject ${tool}`,
+      );
+    }
+  }
+});
+
+test("predictable-output reviews reject additional file-mutation aliases", async () => {
+  const spec = await loadEvalSpec(
+    join("tests", "dotnet-test", "test-review", "eval.yaml"),
+  );
+  const names = [
+    "Review summary and option diagnostic verification",
+  ];
+  for (const name of names) {
+    const item = spec.stimuli.find((entry) => entry.name === name);
+    assert.ok(item, `missing scenario: ${name}`);
+    const grader = item.graders.find((entry) => entry.type === "tool-calls");
+    assert.ok(grader, `${name} must have a tool-calls grader`);
+    assert.equal((await grade(grader, completedToolCall("view"))).passed, true);
+    for (const tool of ["rename", "move", "write", "write_file", "append", "append_file"]) {
+      assert.equal((await grade(grader, completedToolCall(tool))).passed, false, `${name} must reject ${tool}`);
+    }
+  }
+});
+
+test("skill-invocation required list affects trajectory results", async () => {
+  const required = {
+    type: "skill-invocation",
+    config: { required: ["target-skill"] },
+  };
+  assert.equal(
+    (
+      await grade(required, [
+        { type: "skill_activation", data: { name: "target-skill" } },
+      ])
+    ).passed,
+    true,
+  );
+  assert.equal(
+    (
+      await grade(required, [
+        { type: "skill_activation", data: { name: "other-skill" } },
+      ])
+    ).passed,
+    false,
+  );
+});
+
+const declineSpecs = [
+  ["dotnet-nuget", "convert-to-cpm", "Decline CPM conversion for packages.config project"],
+  ["dotnet-diag", "android-tombstone-symbolication", "Reject iOS crash log as wrong format"],
+  ["dotnet-diag", "clr-activation-debugging", "Decline non-CLR-activation issue"],
+  ["dotnet-diag", "dump-collect", "Decline dump analysis request"],
+];
+
+for (const [plugin, skill, name] of declineSpecs) {
+  test(`${plugin}/${skill} decline checks outcomes without an activation contract`, async () => {
+    const spec = await loadEvalSpec(join("tests", plugin, skill, "eval.yaml"));
+    const item = spec.stimuli.find((entry) => entry.name === name);
+    assert.ok(item, `missing scenario: ${name}`);
+    assert.ok(item.graders?.length > 0, `${name} must retain outcome graders`);
+    assert.equal(
+      item.graders.some((grader) => grader.type === "skill-invocation"),
+      false,
+      `${name} must not penalize skill activation`,
+    );
+    assert.notEqual(
+      String(item.tags?.expect_activation).trim().toLowerCase(),
+      "false",
+      `${name} must remain preference evidence, not a dormancy contract`,
+    );
+  });
+}
+
+test("migrate-dotnet8-to-dotnet9 does not grade its own activation as a failure", async () => {
+  const spec = await loadEvalSpec(
+    join("tests", "dotnet-upgrade", "migrate-dotnet8-to-dotnet9", "eval.yaml"),
+  );
+  assert.ok(spec.stimuli.length > 0);
+  for (const stimulus of spec.stimuli) {
+    assert.ok(
+      !(stimulus.graders ?? []).some((item) => item.type === "skill-invocation"),
+      `${stimulus.name} must not reject the skill under test`,
+    );
+    assert.notEqual(
+      String(stimulus.tags?.expect_activation ?? "").toLowerCase(),
+      "false",
+      `${stimulus.name} is a migration task where the skill is expected to activate`,
+    );
+  }
+});

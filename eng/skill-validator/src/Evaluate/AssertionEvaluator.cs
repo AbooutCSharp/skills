@@ -11,12 +11,14 @@ public static class AssertionEvaluator
         IReadOnlyList<Assertion> assertions,
         string agentOutput,
         string workDir,
-        int scenarioTimeoutSeconds = EvalSchema.DefaultScenarioTimeoutSeconds)
+        int scenarioTimeoutSeconds = EvalSchema.DefaultScenarioTimeoutSeconds,
+        RunMetrics? metrics = null)
     {
         var results = new List<AssertionResult>();
         foreach (var assertion in assertions)
         {
-            var result = await EvaluateAssertion(assertion, agentOutput, workDir, scenarioTimeoutSeconds);
+            var result = await EvaluateAssertion(
+                assertion, agentOutput, workDir, scenarioTimeoutSeconds, metrics);
             results.Add(result);
         }
         return results;
@@ -28,6 +30,52 @@ public static class AssertionEvaluator
     {
         var results = new List<AssertionResult>();
         var usedTools = metrics.ToolCallBreakdown.Keys.ToList();
+
+        if (scenario.DenyShell)
+        {
+            var denied = metrics.Events.Any(evt => evt.Type == "evaluator.shell_denied");
+            results.Add(new AssertionResult(
+                new Assertion(AssertionType.ShellDenied),
+                denied,
+                denied
+                    ? "Shell execution was rejected by the evaluator"
+                    : "No shell rejection was observed; the denial path was not exercised"));
+        }
+
+        if (scenario.RejectAgents is { } rejectAgents)
+        {
+            foreach (var name in rejectAgents)
+            {
+                var delegated = metrics.Events.Any(evt =>
+                    evt.Type == "subagent.started"
+                    && evt.Data.TryGetValue("agentName", out var agentName)
+                    && agentName?.GetValue<string>() is { } actual
+                    && AgentRunner.AgentNamesMatch(actual, name));
+                results.Add(new AssertionResult(
+                    new Assertion(AssertionType.RejectAgents, Value: name),
+                    !delegated,
+                    delegated ? $"Agent '{name}' was started as a delegate" : $"No delegation to '{name}' was observed"));
+            }
+        }
+
+        if (scenario.RejectShellRetries)
+        {
+            var denialObserved = false;
+            var retryObserved = false;
+            foreach (var evt in metrics.Events)
+            {
+                if (evt.Type == "evaluator.shell_denied")
+                    denialObserved = true;
+                else if (denialObserved && evt.Type == "tool.execution_start"
+                    && evt.Data.TryGetValue("toolName", out var toolName)
+                    && AgentRunner.IsShellTool(toolName?.GetValue<string>()))
+                    retryObserved = true;
+            }
+            results.Add(new AssertionResult(
+                new Assertion(AssertionType.RejectShellRetries),
+                !retryObserved,
+                retryObserved ? "A shell tool was requested after capability-wide denial" : "No post-denial shell request was observed"));
+        }
 
         if (scenario.ExpectTools is not null)
         {
@@ -86,7 +134,8 @@ public static class AssertionEvaluator
         Assertion assertion,
         string agentOutput,
         string workDir,
-        int scenarioTimeoutSeconds)
+        int scenarioTimeoutSeconds,
+        RunMetrics? metrics)
     {
         return assertion.Type switch
         {
@@ -98,7 +147,7 @@ public static class AssertionEvaluator
             AssertionType.OutputNotContains => EvalOutputNotContains(assertion, agentOutput),
             AssertionType.OutputMatches => EvalOutputMatches(assertion, agentOutput),
             AssertionType.OutputNotMatches => EvalOutputNotMatches(assertion, agentOutput),
-            AssertionType.ExitSuccess => EvalExitSuccess(assertion, agentOutput),
+            AssertionType.ExitSuccess => EvalExitSuccess(assertion, agentOutput, metrics),
             AssertionType.RunCommandAndAssert => await EvalRunCommandAndAssert(assertion, workDir, scenarioTimeoutSeconds),
             _ => new AssertionResult(assertion, false, $"Unknown assertion type: {assertion.Type}"),
         };
@@ -194,12 +243,20 @@ public static class AssertionEvaluator
 
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(5);
 
+    private static readonly Regex LeadingInlineFlags = new(@"^\(\?[ims]+\)", RegexOptions.CultureInvariant);
+
+    // A leading flag group such as (?i), (?m) or (?s) declares the complete flag set, as in Vally:
+    // .NET applies it inline and the match is case-sensitive unless it includes i.
+    // Patterns without one keep the legacy case-insensitive default.
+    internal static RegexOptions GetOutputRegexOptions(string pattern) =>
+        LeadingInlineFlags.IsMatch(pattern) ? RegexOptions.None : RegexOptions.IgnoreCase;
+
     private static AssertionResult EvalOutputMatches(Assertion a, string agentOutput)
     {
         var pattern = a.Pattern ?? "";
         try
         {
-            bool matches = Regex.IsMatch(agentOutput, pattern, RegexOptions.IgnoreCase, RegexTimeout);
+            bool matches = Regex.IsMatch(agentOutput, pattern, GetOutputRegexOptions(pattern), RegexTimeout);
             return new AssertionResult(a, matches,
                 matches
                     ? $"Output matches pattern '{pattern}'"
@@ -217,7 +274,7 @@ public static class AssertionEvaluator
         var pattern = a.Pattern ?? "";
         try
         {
-            bool matches = Regex.IsMatch(agentOutput, pattern, RegexOptions.IgnoreCase, RegexTimeout);
+            bool matches = Regex.IsMatch(agentOutput, pattern, GetOutputRegexOptions(pattern), RegexTimeout);
             return new AssertionResult(a, !matches,
                 !matches
                     ? $"Output does not match pattern '{pattern}' (expected)"
@@ -230,14 +287,71 @@ public static class AssertionEvaluator
         }
     }
 
-    private static AssertionResult EvalExitSuccess(Assertion a, string agentOutput)
+    // Exact tool results the SDK produces when the evaluator refuses a call for a path
+    // outside the work area; the agent sees the refusal and can recover. These texts are
+    // shared with other causes, so the matching denial event must also record the
+    // outside-path cause. Other refusals still count as errors.
+    private static readonly HashSet<string> RecoverablePermissionRefusals = new(StringComparer.Ordinal)
     {
-        bool success = agentOutput.Length > 0;
+        "The user rejected this tool call. User feedback: " + AgentRunner.ShellPolicyRefusalReason,
+        "The user rejected this tool call. User feedback: " + AgentRunner.PathRefusalReason,
+        "Denied by preToolUse hook: " + AgentRunner.PathRefusalReason,
+    };
+
+    private static AssertionResult EvalExitSuccess(
+        Assertion a,
+        string agentOutput,
+        RunMetrics? metrics)
+    {
+        var hasOutput = agentOutput.Length > 0;
+        var idleIndex = metrics?.Events?.FindLastIndex(evt => evt.Type == "session.idle") ?? -1;
+        // A refusal text counts only when the evaluator itself recorded an outside-path
+        // denial for the same tool call. A tool that returns the same text, or a denial for
+        // another cause (network, filesystem link, unclassified command, blank path, session
+        // state) that shares the refusal text, is not exempted.
+        var deniedToolCallIds = metrics?.Events?
+            .Where(evt => evt.Type == "evaluator.permission_denied"
+                && evt.Data.TryGetValue("cause", out var cause)
+                && cause is System.Text.Json.Nodes.JsonValue causeValue
+                && causeValue.TryGetValue<string>(out var causeText)
+                && causeText == AgentRunner.OutsidePathDenialCause)
+            .Select(evt => ToolCallIdOf(evt))
+            .Where(id => id is not null)
+            .ToHashSet(StringComparer.Ordinal) ?? [];
+        var permissionRefusals = metrics?.Events?.Take(idleIndex).Count(evt =>
+            evt.Type == "tool.execution_complete"
+            && evt.Data.TryGetValue("success", out var successValue)
+            && successValue?.ToString() == "false"
+            && evt.Data.TryGetValue("result", out var result)
+            && result?.ToString() is { } text
+            && RecoverablePermissionRefusals.Contains(text)
+            && ToolCallIdOf(evt) is { } toolCallId
+            && deniedToolCallIds.Contains(toolCallId)) ?? 0;
+        var errors = Math.Max(0, (metrics?.ErrorCount ?? 0) - permissionRefusals);
+        var terminalError = metrics?.TerminalErrorCount > 0
+            || metrics?.Events?.Any(evt => evt.Type is "session.error" or "runner.error") == true;
+        var completedCleanly = metrics is null
+            || (!metrics.TimedOut
+                && errors == 0
+                && !terminalError
+                && idleIndex >= 0);
+        bool success = hasOutput && completedCleanly;
         return new AssertionResult(a, success,
-            success
-                ? "Agent completed successfully"
-                : "Agent produced no output");
+            success ? "Agent completed successfully"
+            : !hasOutput ? "Agent produced no output"
+            : metrics?.TimedOut == true ? "Agent produced output but timed out"
+            : terminalError ? "Agent produced output but recorded a terminal error"
+            : errors > 0 ? $"Agent produced output but recorded {errors} error(s)"
+            : "Agent produced output but did not reach session.idle");
     }
+
+    private static string? ToolCallIdOf(AgentEvent evt) =>
+        evt.Data.TryGetValue("toolCallId", out var id)
+        && id is System.Text.Json.Nodes.JsonValue value
+        && value.TryGetValue<string>(out var text)
+        && text.Length > 0
+            ? text
+            : null;
 
     private const int MaxOutputLength = 4096;
 
@@ -259,15 +373,28 @@ public static class AssertionEvaluator
             return new AssertionResult(a, false, $"Invalid timeout value {timeoutSeconds}s. Timeout must be greater than 0.");
         }
 
-        var processStartInfo = new ProcessStartInfo(command, cmd.CommandArguments ?? string.Empty)
+        var processStartInfo = new ProcessStartInfo
         {
+            FileName = command,
             WorkingDirectory = workDir,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
         };
+        if (cmd.ArgumentList is { Length: > 0 })
+        {
+            foreach (var argument in cmd.ArgumentList)
+                processStartInfo.ArgumentList.Add(argument);
+        }
+        else
+        {
+            processStartInfo.Arguments = cmd.CommandArguments ?? string.Empty;
+        }
 
         AgentRunner.ScrubSensitiveEnvironment(processStartInfo);
+        var displayedArguments = cmd.ArgumentList is { Length: > 0 }
+            ? string.Join(" ", cmd.ArgumentList)
+            : cmd.CommandArguments;
 
         Process process;
         try
@@ -275,13 +402,13 @@ public static class AssertionEvaluator
             var started = Process.Start(processStartInfo);
             if (started is null)
             {
-                return new AssertionResult(a, false, $"Failed to start process '{command}' {cmd.CommandArguments}");
+                return new AssertionResult(a, false, $"Failed to start process '{command}' {displayedArguments}");
             }
             process = started;
         }
         catch (Exception ex)
         {
-            return new AssertionResult(a, false, $"Failed to start process '{command}' {cmd.CommandArguments}: {ex.Message}");
+            return new AssertionResult(a, false, $"Failed to start process '{command}' {displayedArguments}: {ex.Message}");
         }
 
         using (process)

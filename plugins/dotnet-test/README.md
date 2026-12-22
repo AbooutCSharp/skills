@@ -1,103 +1,82 @@
 # dotnet-test
 
-Skills and agents for running, generating, analyzing, migrating, and improving .NET tests across all major frameworks (MSTest, xUnit, NUnit, TUnit) and platforms (VSTest, Microsoft.Testing.Platform).
+Run .NET tests, write or repair tests, review their quality, prove that they
+catch the behavior a change addresses, or remove production testability
+obstacles. The authoring, review, and evidence workflows support .NET and
+common Python, TypeScript/JavaScript, Java, Go, Ruby, Rust, Swift, Kotlin,
+PowerShell, and C++ test frameworks.
 
-## When to use this plugin
-
-- **Run tests** — execute `dotnet test` with automatic platform/framework detection and filter syntax
-- **Generate tests** — scaffold comprehensive unit tests for any language via a multi-agent pipeline
-- **Migrate tests** — upgrade MSTest v1/v2 → v3 → v4, xUnit v2 → v3, or VSTest → Microsoft.Testing.Platform
-- **Audit test quality** — detect anti-patterns, test smells, assertion gaps, and coverage risks
-- **Improve testability** — find static dependencies, generate wrappers, and migrate call sites to injectable abstractions
-- **Measure coverage** — collect code coverage, compute CRAP scores, and surface risk hotspots
+For framework and runner migrations (for example xUnit → MSTest or VSTest →
+Microsoft.Testing.Platform), install the separate
+[`dotnet-test-migration`](../dotnet-test-migration/) plugin.
 
 ## Skills
 
-### Test execution
+Each skill is an entry point. Its `SKILL.md` selects a workflow and points to
+the bundled `references/` files to read for that request.
 
-| Skill | Description |
-|---|---|
-| **run-tests** | Run .NET tests via `dotnet test` with platform/framework auto-detection and filter support |
-| **mtp-hot-reload** | Rapid test-fix iteration using MTP hot reload (edit code → re-run without rebuilding) |
+| Skill | When to use it | Bundled guidance and tools |
+|---|---|---|
+| [`dotnet-test-runner`](skills/dotnet-test-runner/SKILL.md) | Identify the .NET platform/framework, select non-obvious commands or filters, use MTP hot reload, or measure coverage and CRAP risk | Separate execution, platform, command-mode, filter, hot reload, coverage, and CRAP references. The coverage helpers `Compute-CrapScores.ps1` and `Extract-MethodCoverage.ps1` share `CoverageData.ps1`. |
+| [`test-authoring`](skills/test-authoring/SKILL.md) | Test your own change; generate, repair, or strengthen tests; find source without tests; or scaffold and wire a test project | Own-change testing and web/UI harnesses, general test generation and report-safe naming, version-aware MSTest authoring, and per-language guidance and examples. Static source-to-test pairing uses `Find-UntestedSources.cs` (Roslyn) or `find_untested_sources.py` (tree-sitter). |
+| [`test-review`](skills/test-review/SKILL.md) | Review existing tests without edits or execution | Per-test grading, assertion quality, common anti-patterns, formal smells, static behavioral gaps, and language-specific guidance. Curated grading uses its bundled `per-test-read-only.md` when production context is available. |
+| [`test-evidence`](skills/test-evidence/SKILL.md) | Assess whether tests detect an identified change, classify their traits, or verify test gaps with execution when requested | Revision-bound evidence, trait tagging and its language matrix, opt-in gap verification and a mutation catalog. Static predictions are not executed proof. |
+| [`dotnet-testability`](skills/dotnet-testability/SKILL.md) | Identify hard-to-test C# dependencies or, when explicitly requested, introduce or adopt a seam | Detect ambient dependencies, generate or adopt wrappers, migrate call sites and wire production callers, or unblock one deterministic test with a minimal seam. |
 
-### Test generation
+Use the [own-change testing workflow](skills/test-authoring/references/test-code-changes.md)
+when a C#/.NET production fix or feature needs a durable repository test.
+Start with the nearest existing harness and run the narrowest covering test
+when authorized. Read the
+[web and UI harness guide](skills/test-authoring/references/web-and-ui-harnesses.md)
+for ASP.NET Core, Blazor, gRPC, or proxy changes. Focused work does not require the
+broad test-generation pipeline.
 
-| Skill | Description |
-|---|---|
-| **code-testing-agent** | Multi-agent pipeline (Research → Plan → Implement → Build → Test → Fix → Lint) that generates tests for any language |
-| **writing-mstest-tests** | Best practices and modern APIs for writing MSTest 3.x/4.x tests |
+The [overlay guide](OVERLAYS.md) documents how repositories can supply local
+runner commands and MSTest/scaffolding conventions, including v1.0 compatibility.
 
-### Test migration
+### Single-file test-value evidence
 
-| Skill | Description |
-|---|---|
-| **migrate-mstest-v1v2-to-v3** | Upgrade MSTest v1 (assembly refs) or v2 (NuGet 1.x–2.x) to v3 |
-| **migrate-mstest-v3-to-v4** | Upgrade MSTest v3 to v4 — handles all source and behavioral breaking changes |
-| **migrate-xunit-to-xunit-v3** | Upgrade xUnit.net v2 to v3 |
-| **migrate-vstest-to-mtp** | Migrate from VSTest runner to Microsoft.Testing.Platform |
-
-### Test quality & analysis
-
-| Skill | Description |
-|---|---|
-| **test-anti-patterns** | Quick pragmatic scan for ~15 common test quality issues with severity ranking |
-| **test-smell-detection** | Deep formal audit using academic test smell taxonomy (19 smell types) |
-| **assertion-quality** | Measure assertion variety and depth — find shallow tests that barely verify anything |
-| **test-gap-analysis** | Pseudo-mutation analysis to find test blind spots that coverage numbers miss |
-| **test-tagging** | Tag tests with standardized traits (smoke, regression, boundary, critical-path, etc.) |
-
-### Coverage & risk
-
-| Skill | Description |
-|---|---|
-| **coverage-analysis** | Project-wide code coverage collection with CRAP score computation and risk hotspot reporting |
-| **crap-score** | Calculate CRAP (Change Risk Anti-Patterns) scores for individual methods, classes, or files |
-
-### Testability improvement
-
-| Skill | Description |
-|---|---|
-| **detect-static-dependencies** | Scan C# code for hard-to-test statics (DateTime.Now, File.*, HttpClient, etc.) |
-| **generate-testability-wrappers** | Generate wrapper interfaces or guide adoption of built-in abstractions (TimeProvider, IFileSystem) |
-| **migrate-static-to-wrapper** | Bulk-replace static call sites with injected wrapper calls and add constructor injection |
-
-### Reference data (loaded by other skills)
-
-| Skill | Description |
-|---|---|
-| **code-testing-extensions** | Language-specific guidance files loaded by the code-testing pipeline |
-| **platform-detection** | Detect VSTest vs MTP and identify the test framework from project files |
-| **filter-syntax** | Test filter syntax reference for VSTest and MTP across all frameworks |
-| **dotnet-test-frameworks** | Framework detection patterns, assertion APIs, skip annotations, and lifecycle methods |
+Consumers that only need revision-bound evidence can vendor the exact bytes
+of [`skills/test-evidence/references/test-value-evidence.md`](skills/test-evidence/references/test-value-evidence.md).
+The reference has no bundled dependencies; load it directly from your own
+workflow rather than installing it as a `SKILL.md`. Record the upstream commit
+or blob and SHA-256, and keep repository-specific adapters outside the vendored
+file. Consumers pinned to v1.0 can continue using their pinned release's
+`skills/test-value-evidence/SKILL.md`. Neither version grants permission to run
+experiments or publish results.
 
 ## Agents
 
-### User-facing agents
+The GitHub Copilot `test-engineer` agent is the single user-facing entry point
+for end-to-end testing work. It handles focused work inline and delegates
+substantial work to internal specialists when available.
 
-These are the entry-point agents you invoke directly:
-
-| Agent | Purpose |
+| Internal agent | Role |
 |---|---|
-| **code-testing-generator** | Orchestrates the full test generation pipeline (research → plan → implement → build → test → fix → lint) |
-| **test-migration** | Auto-detects framework/version and routes to the correct migration skill |
-| **test-quality-auditor** | Runs multi-skill audit pipelines for comprehensive test suite assessment |
-| **testability-migration** | End-to-end testability improvement: detect → generate wrappers → migrate call sites |
+| `test-quality-auditor` | Bounded, evidence-based test-suite assessment |
+| `testability-migration` | Explicit .NET testability refactors and deterministic tests |
+| `code-testing-researcher`, `code-testing-planner` | Discover conventions and scope; plan larger test implementations |
+| `code-testing-implementer` | Implement and verify one phase |
+| `code-testing-builder`, `code-testing-tester`, `code-testing-fixer`, `code-testing-linter` | Optional build, test, diagnosis, and formatting workers |
 
-### Internal subagents
-
-These are pipeline stages invoked automatically by the agents above (`user-invocable: false`). You do not need to call them directly:
-
-| Agent | Called by | Purpose |
-|---|---|---|
-| **code-testing-researcher** | code-testing-generator | Analyzes codebase structure, testing patterns, and testability |
-| **code-testing-planner** | code-testing-generator | Creates phased test implementation plans from research findings |
-| **code-testing-implementer** | code-testing-generator | Implements one phase from the plan, runs build-test-fix cycles |
-| **code-testing-builder** | code-testing-implementer | Runs build/compile commands and reports results |
-| **code-testing-tester** | code-testing-implementer | Runs test commands and reports pass/fail results |
-| **code-testing-fixer** | code-testing-implementer | Fixes compilation errors in source or test files |
-| **code-testing-linter** | code-testing-implementer | Runs code formatting and linting |
+Codex plugin installs expose the skills, not the Copilot `.agent.md`
+definitions or their handoffs. In VS Code, nested delegation is optional and
+requires `"chat.subagents.allowInvocationsFromSubagents": true`; otherwise
+the parent agent completes the phases inline.
 
 ## Prerequisites
 
-- .NET SDK installed (`dotnet` on PATH)
-- A project with an existing test framework (MSTest, xUnit, NUnit, or TUnit) for execution and analysis skills
+- For execution, use the repository's existing framework and runtime. SDK-style
+  .NET projects require the appropriate .NET SDK; classic non-SDK projects
+  require their existing Windows/Visual Studio toolchain, commonly full
+  MSBuild with `vstest.console.exe` or `MSTest.exe`.
+- For .NET coverage and CRAP, use a compatible Cobertura report. The bundled
+  coverage helpers require PowerShell 7. Use the existing classic coverage
+  workflow or report the limitation; do not inject SDK-style packages into a
+  classic project. For non-.NET projects, use the language's native tooling.
+- For static pairing, the Roslyn helper needs a .NET SDK with file-based app
+  support (the repository pins SDK 11); the polyglot helper needs Python 3.10+
+  and `tree-sitter-language-pack`.
+- Read-only reviews and static evidence do not require a working test runtime.
+  Production seam edits require explicit authorization and must respect
+  repository policy.
